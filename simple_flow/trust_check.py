@@ -36,7 +36,17 @@ def main():
 
     d = os.path.abspath(args.run_dir)
     original, generated = os.path.join(d, "original.sv"), os.path.join(d, "generated.sv")
-    with open(os.path.join(d, "match_lines.eqy")) as f:
+    # The match lines that belong to generated.sv: those of the last EQY
+    # step that passed (a debug round writes match_lines_debug_<N>.eqy).
+    ml = "match_lines.eqy"
+    sp = os.path.join(d, "summary.json")
+    if os.path.exists(sp):
+        with open(sp) as f:
+            steps = json.load(f).get("steps", [])
+        passed = [x["step"] for x in steps if x["step"].startswith("eqy") and x.get("outcome") == "pass"]
+        if passed and os.path.exists(os.path.join(d, f"match_lines{passed[-1][3:]}.eqy")):
+            ml = f"match_lines{passed[-1][3:]}.eqy"
+    with open(os.path.join(d, ml)) as f:
         lines, _ = eqy_check.filter_match_lines(f.read())
     gold = eqy_check.design_names(original, args.top, args.define, recipe=args.recipe)
     gate = eqy_check.design_names(generated, args.top, args.define, recipe=args.recipe)
@@ -49,7 +59,7 @@ def main():
                         solver=eqy_check.default_solver(), defines=args.define,
                         recipe=args.recipe)
     v = eqy_check.run_eqy(eqy_file, os.path.join(tdir, "eqy_out"), lines)
-    out = {"recipe": args.recipe, "eqy_pass": v["pass"], "partitions": v["partitions"], "reasons": v["reasons"],
+    out = {"recipe": args.recipe, "match_lines_file": ml, "eqy_pass": v["pass"], "partitions": v["partitions"], "reasons": v["reasons"],
            "dropped_lines": [l for l, _ in dropped]}
     out["clock_check"] = soundness.clock_check(original, generated, args.top, args.define)
     tlv = os.path.join(d, "converted.tlv")
