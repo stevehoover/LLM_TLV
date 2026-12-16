@@ -10,7 +10,6 @@
 """
 
 import json
-import re
 import os
 
 from . import eqy_check, mutate, sandpiper
@@ -23,15 +22,12 @@ def mutation_check(run_dir, original, generated, top, match_lines, defines=(), p
     work = os.path.join(mdir, "work")
     os.makedirs(work, exist_ok=True)
 
-    base = netlist(generated, top, defines, params)
-
     def elaborates(path):
-        """Usable site: Yosys elaborates the mutant AND its netlist differs
-        from the unmutated one under this parameter set (a mutation inside an
-        inactive generate branch or other dead code changes nothing and
-        cannot be caught by any check). Decided from elaboration only."""
+        """Usable site: Yosys elaborates the mutant AND the mutant is not
+        equivalent to the unmutated gate under this parameter set (see
+        equivalent()). Decided without looking at gold or EQY results."""
         ok, _ = sandpiper.elaborate(path, top, work, defines)
-        return ok and base is not None and netlist(path, top, defines, params) not in (None, base)
+        return ok and not equivalent(generated, path, top, defines, params)
 
     results = []
     for m in mutate.make_mutants(generated, mdir, elaborates, seed=seed):
@@ -55,32 +51,28 @@ def mutation_check(run_dir, original, generated, top, match_lines, defines=(), p
     return summary
 
 
-def netlist(sv_path, top, defines=(), params=()):
-    """Elaborated, flattened, optimized RTLIL of `top` without attributes
-    (source locations), or None if Yosys fails. `opt -full` folds muxes
-    whose select is a constant parameter expression, so logic behind
-    `(P == 0) ? a : b` with P fixed counts as dead, like an inactive
-    generate branch."""
+def equivalent(base_sv, mut_sv, top, defines=(), params=()):
+    """True if Yosys proves the two designs equivalent for this parameter
+    set (equiv_make + equiv_simple + equiv_induct, both sides flattened).
+    Used only to decide whether a mutation site is live: a mutant equal to
+    the unmutated gate (dead code, an inactive generate branch, a constant
+    parameter ternary arm) can never be caught by any check. This compares
+    gate with mutated gate; it never looks at the gold design or at EQY."""
     import subprocess
-    import tempfile
     dflags = " ".join(f"-D{d}" for d in defines)
     chp = "".join(f"chparam -set {n} {v} {top}; " for n, v in params)
-    with tempfile.TemporaryDirectory() as d:
-        out = os.path.join(d, "n.il")
-        script = (f"read_verilog -sv -formal {dflags} {os.path.abspath(sv_path)}; {chp}"
-                  f"hierarchy -top {top}; proc; flatten; opt -full; opt_clean -purge; write_rtlil {out}")
-        p = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=120)
-        if p.returncode != 0 or not os.path.exists(out):
-            return None
-        with open(out) as f:
-            text = f.read()
-    # Auto-generated names embed the source path, line and a counter
-    # ($and$/x/mutant_op.sv:213$45); collapse them so only structure,
-    # cell types and constants are compared.
-    text = re.sub(r"\$[A-Za-z_]+\$[^\s]*?\$\d+(\.[\w.]+)?", "$auto", text)
-    return "\n".join(sorted(l for l in text.splitlines()
-                            if not l.lstrip().startswith(("attribute", "autoidx", "#"))))
+
+    def load(path, name):
+        return (f"read_verilog -sv -formal {dflags} {os.path.abspath(path)}; {chp}"
+                f"hierarchy -top {top}; proc; flatten; opt_clean; rename {top} {name}; "
+                f"design -stash {name}; ")
+    script = (load(base_sv, "gold") + load(mut_sv, "gate")
+              + "design -copy-from gold -as gold gold; design -copy-from gate -as gate gate; "
+                "equiv_make gold gate equiv; hierarchy -top equiv; async2sync; "
+                "equiv_simple -seq 5; equiv_induct -seq 5; equiv_status -assert")
+    p = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=300)
+    return p.returncode == 0
 
 
 def parse_params(spec):

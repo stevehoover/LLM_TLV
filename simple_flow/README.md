@@ -121,9 +121,13 @@ call and checked by EQY (`eqy_out_debug_<N>/`).
   assignments, multi-line ones included, and `if` conditions; never inside
   `[...]` or comments), sites chosen by a seeded RNG (`--mutation-seed`)
   without looking at EQY results. A site is used only if Yosys elaborates
-  the mutant and its elaborated netlist differs from the unmutated one, so
-  a mutation in dead code (an inactive generate branch) is skipped rather
-  than reported as an escape. Each mutant is run through the same EQY setup;
+  the mutant and Yosys's equivalence passes (`equiv_make`, `equiv_simple`,
+  `equiv_induct`) do not prove it equal to the unmutated gate for the
+  tested parameters, so a mutation in dead code (an inactive generate
+  branch, a constant parameter ternary arm) is skipped rather than reported
+  as an escape. This compares gate with mutated gate only. If no sized
+  literal is usable, the constant kind falls back to a stuck-at-0
+  right-hand side (`"fallback": "stuck-at-0"`). Each mutant is run through the same EQY setup;
   it is caught only if a partition reports FAIL (a counterexample). Results
   in `mutation/mutation.json`.
 - **Configurations**: each `--config NAME:P=V[,P=V]` reruns EQY with

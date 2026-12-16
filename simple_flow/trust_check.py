@@ -62,7 +62,7 @@ def main():
         out["mutation"] = {"caught": m["caught"], "total": m["total"],
                            "mutants": [{k: r.get(k) for k in ("kind", "line", "before", "after",
                                                                "caught", "partition_status_counts",
-                                                               "error", "sites")} for r in m["mutants"]]}
+                                                               "error", "sites", "fallback")} for r in m["mutants"]]}
         if args.config:
             res = trust.config_check(tdir, original, generated, args.top, lines,
                                      [trust.parse_config(c) for c in args.config],

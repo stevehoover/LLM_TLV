@@ -182,6 +182,15 @@ endmodule
 """
 
 
+GEN_SHARED = """module m #(parameter W = 1) (input wire clk, input wire a, input wire b, input wire c, output wire q);
+// ---------- Generated Code Ends ----------
+   wire y = c ^ (a & b);
+   wire n = c | (a & b);
+   assign q = (W == 1) ? y : n;
+endmodule
+"""
+
+
 GEN_TERN = """module m #(parameter W = 1) (input wire clk, input wire a, input wire b, output wire q);
 // ---------- Generated Code Ends ----------
    wire q1 = a & b;
@@ -191,9 +200,11 @@ endmodule
 """
 
 
-def test_netlist_liveness():
-    # From serv_bufreg: a mutant inside the inactive generate branch
-    # cannot change behavior; the site picker must see that from Yosys.
+def test_mutant_liveness():
+    # A mutant inside the inactive generate branch, or behind a constant
+    # parameter ternary, cannot change behavior; the site picker must see
+    # that. serv_rf_if showed a dead arm that shares subexpressions with a
+    # live one, so structural netlist comparison is not enough.
     if not shutil.which("yosys"):
         print("  (skipped: no yosys)")
         return
@@ -201,18 +212,27 @@ def test_netlist_liveness():
     g = write(os.path.join(d, "g.sv"), GEN_BRANCH)
     live = write(os.path.join(d, "live.sv"), GEN_BRANCH.replace("a & b", "a | b"))
     dead = write(os.path.join(d, "dead.sv"), GEN_BRANCH.replace("q = a | b", "q = a & b"))
-    base = trust.netlist(g, "m")
-    assert base is not None
-    assert trust.netlist(live, "m") != base
-    assert trust.netlist(dead, "m") == base
-    # Logic behind a constant parameter ternary is dead too.
+    assert not trust.equivalent(g, live, "m")
+    assert trust.equivalent(g, dead, "m")
+    assert not trust.equivalent(g, dead, "m", params=[("W", "4")])
     tern = write(os.path.join(d, "t.sv"), GEN_TERN)
     dead_t = write(os.path.join(d, "dt.sv"), GEN_TERN.replace("wire q4 = a | b", "wire q4 = !(a) | b"))
     live_t = write(os.path.join(d, "lt.sv"), GEN_TERN.replace("wire q1 = a & b", "wire q1 = !(a) & b"))
-    assert trust.netlist(dead_t, "m") == trust.netlist(tern, "m")
-    assert trust.netlist(live_t, "m") != trust.netlist(tern, "m")
-    # Under W=4 the roles swap.
-    assert trust.netlist(dead, "m", params=[("W", "4")]) != trust.netlist(g, "m", params=[("W", "4")])
+    assert trust.equivalent(tern, dead_t, "m")
+    assert not trust.equivalent(tern, live_t, "m")
+    shared = write(os.path.join(d, "s.sv"), GEN_SHARED)
+    dead_s = write(os.path.join(d, "ds.sv"), GEN_SHARED.replace("wire n = c | (a & b);", "wire n = c & (a & b);"))
+    assert trust.equivalent(shared, dead_s, "m")
+
+
+def test_stuck_at_fallback():
+    # No sized literal in live logic (serv_alu at W=1): the const kind
+    # falls back to a stuck-at-0 right-hand side.
+    d = tempfile.mkdtemp()
+    src = write(os.path.join(d, "g.sv"), "module m(input wire a, input wire b, output wire q);\n"
+                "// ---------- Generated Code Ends ----------\n   assign q = a & b;\nendmodule\n")
+    res = mutate.make_mutants(src, os.path.join(d, "mut"), lambda p: True, kinds=("const",))
+    assert res[0].get("fallback") == "stuck-at-0" and res[0]["after"] == "assign q = '0;", res
 
 
 def test_quality_passthrough():

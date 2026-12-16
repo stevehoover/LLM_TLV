@@ -218,7 +218,8 @@ def trust_step(args, run, original, generated, accepted):
         run.info["mutation"] = {"caught": m["caught"], "total": m["total"]}
         run.step("mutation", f"{m['caught']}/{m['total']} caught",
                  mutants=[{k: r.get(k) for k in ("kind", "line", "before", "after", "caught",
-                                                  "partitions", "partition_status_counts", "error")}
+                                                  "partitions", "partition_status_counts", "error",
+                                                  "fallback")}
                           for r in m["mutants"]])
         if not m["caught"] == m["total"] == 3:
             ok = False

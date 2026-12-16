@@ -2,7 +2,10 @@
 to catch each one.
 
 Three mutation kinds, one mutant each:
-  const   flip one sized literal (1'b0 <-> 1'b1; wider literals flip bit 0)
+  const   flip one sized literal (1'b0 <-> 1'b1; wider literals flip bit 0);
+          if no literal site is usable, fall back to a stuck-at constant:
+          one assignment's right-hand side becomes '0 (reported as
+          kind "const", "fallback": "stuck-at-0")
   op      swap one binary operator (& <-> |, + <-> -, == <-> !=, ^ -> |, < <-> >=)
   cond    invert one condition (the condition of a ?: or of an `if (...)`)
 
@@ -148,6 +151,17 @@ def candidates(text, kind):
     return out
 
 
+def stuck_at_candidates(text):
+    """(start, end, "'0") for each assignment right-hand side."""
+    start = logic_region_start(text)
+    mt = mask(text)
+    out = []
+    for a, b in _rhs_spans(mt, start):
+        if text[a:b].strip() and text[a:b].strip() != "'0":
+            out.append((a, b, " '0"))
+    return out
+
+
 def apply(text, cand):
     a, b, rep = cand
     new = text[:a] + rep + text[b:]
@@ -169,19 +183,27 @@ def make_mutants(gen_sv, out_dir, elaborates, seed=1, kinds=("const", "op", "con
         text = f.read()
     res = []
     for kind in kinds:
-        cands = candidates(text, kind)
-        rng = random.Random(f"{seed}:{kind}")
-        rng.shuffle(cands)
-        done = None
-        for c in cands[:25]:
-            mtext, info = apply(text, c)
-            if mtext == text:
-                continue
-            path = os.path.join(out_dir, f"mutant_{kind}.sv")
-            with open(path, "w") as f:
-                f.write(mtext)
-            if elaborates(path):
-                done = {"kind": kind, "path": path, "sites": len(cands), **info}
+        tries = [(None, candidates(text, kind))]
+        if kind == "const":
+            tries.append(("stuck-at-0", stuck_at_candidates(text)))
+        done, tried = None, []
+        for fallback, cands in tries:
+            rng = random.Random(f"{seed}:{kind}:{fallback}")
+            rng.shuffle(cands)
+            tried.append(len(cands))
+            for c in cands[:25]:
+                mtext, info = apply(text, c)
+                if mtext == text:
+                    continue
+                path = os.path.join(out_dir, f"mutant_{kind}.sv")
+                with open(path, "w") as f:
+                    f.write(mtext)
+                if elaborates(path):
+                    done = {"kind": kind, "path": path, "sites": len(cands), **info}
+                    if fallback:
+                        done["fallback"] = fallback
+                    break
+            if done:
                 break
-        res.append(done or {"kind": kind, "error": f"no usable site ({len(cands)} candidates)"})
+        res.append(done or {"kind": kind, "error": f"no usable site (candidates tried per list: {tried})"})
     return res
