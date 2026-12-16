@@ -56,8 +56,11 @@ def mutation_check(run_dir, original, generated, top, match_lines, defines=(), p
 
 
 def netlist(sv_path, top, defines=(), params=()):
-    """Elaborated, flattened, cleaned RTLIL of `top` without attributes
-    (source locations), or None if Yosys fails."""
+    """Elaborated, flattened, optimized RTLIL of `top` without attributes
+    (source locations), or None if Yosys fails. `opt -full` folds muxes
+    whose select is a constant parameter expression, so logic behind
+    `(P == 0) ? a : b` with P fixed counts as dead, like an inactive
+    generate branch."""
     import subprocess
     import tempfile
     dflags = " ".join(f"-D{d}" for d in defines)
@@ -65,7 +68,7 @@ def netlist(sv_path, top, defines=(), params=()):
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "n.il")
         script = (f"read_verilog -sv -formal {dflags} {os.path.abspath(sv_path)}; {chp}"
-                  f"hierarchy -top {top}; proc; flatten; opt_clean -purge; write_rtlil {out}")
+                  f"hierarchy -top {top}; proc; flatten; opt -full; opt_clean -purge; write_rtlil {out}")
         p = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=120)
         if p.returncode != 0 or not os.path.exists(out):
@@ -77,7 +80,7 @@ def netlist(sv_path, top, defines=(), params=()):
     # cell types and constants are compared.
     text = re.sub(r"\$[A-Za-z_]+\$[^\s]*?\$\d+(\.[\w.]+)?", "$auto", text)
     return "\n".join(sorted(l for l in text.splitlines()
-                            if not l.lstrip().startswith("attribute")))
+                            if not l.lstrip().startswith(("attribute", "autoidx", "#"))))
 
 
 def parse_params(spec):
@@ -92,10 +95,11 @@ def parse_params(spec):
 
 
 def parse_config(spec):
-    """'W_4:W=4' or 'RESET_NONE:RESET_STRATEGY="NONE"' -> (name, params)."""
-    name, _, rest = spec.partition(":")
-    if not name or not rest:
-        raise ValueError(f"bad --config {spec!r} (want NAME:P=V[,P=V])")
+    """'W_4:W=4' or 'RESET_NONE:RESET_STRATEGY="NONE"' -> (name, params).
+    'DEFAULT:' (nothing after the colon) is the default parameter values."""
+    name, sep, rest = spec.partition(":")
+    if not name or not sep:
+        raise ValueError(f"bad --config {spec!r} (want NAME:P=V[,P=V] or NAME:)")
     return name, parse_params(rest)
 
 

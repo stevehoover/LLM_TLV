@@ -182,6 +182,15 @@ endmodule
 """
 
 
+GEN_TERN = """module m #(parameter W = 1) (input wire clk, input wire a, input wire b, output wire q);
+// ---------- Generated Code Ends ----------
+   wire q1 = a & b;
+   wire q4 = a | b;
+   assign q = (W == 1) ? q1 : q4;
+endmodule
+"""
+
+
 def test_netlist_liveness():
     # From serv_bufreg: a mutant inside the inactive generate branch
     # cannot change behavior; the site picker must see that from Yosys.
@@ -196,6 +205,12 @@ def test_netlist_liveness():
     assert base is not None
     assert trust.netlist(live, "m") != base
     assert trust.netlist(dead, "m") == base
+    # Logic behind a constant parameter ternary is dead too.
+    tern = write(os.path.join(d, "t.sv"), GEN_TERN)
+    dead_t = write(os.path.join(d, "dt.sv"), GEN_TERN.replace("wire q4 = a | b", "wire q4 = !(a) | b"))
+    live_t = write(os.path.join(d, "lt.sv"), GEN_TERN.replace("wire q1 = a & b", "wire q1 = !(a) & b"))
+    assert trust.netlist(dead_t, "m") == trust.netlist(tern, "m")
+    assert trust.netlist(live_t, "m") != trust.netlist(tern, "m")
     # Under W=4 the roles swap.
     assert trust.netlist(dead, "m", params=[("W", "4")]) != trust.netlist(g, "m", params=[("W", "4")])
 

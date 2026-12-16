@@ -164,6 +164,19 @@ def test_params_in_template():
         raise AssertionError(f"bad parameter accepted: {bad}")
 
 
+def test_parse_config():
+    from lib import trust
+    assert trust.parse_config("W_4:W=4") == ("W_4", [("W", "4")])
+    assert trust.parse_config('R:RESET_STRATEGY="NONE",W=4') == ("R", [("RESET_STRATEGY", '"NONE"'), ("W", "4")])
+    assert trust.parse_config("DEFAULT:") == ("DEFAULT", [])
+    for bad in ("W_4", ":W=4", "X:W"):
+        try:
+            trust.parse_config(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
 def test_counterexample_flag():
     v = eqy_check.read_verdict(fake_workdir(status=(), part_status="FAIL"), 1)
     assert not v["pass"] and v["counterexample"], v
