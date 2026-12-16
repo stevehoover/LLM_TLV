@@ -24,8 +24,10 @@ desktop_agent_verilog_conversion/instructions/conversion_tasks.md.)
 - Inside `\SV_plus` and in TLV expressions, keep whitespace between operators
   and identifiers (`! $a`, `| $b`, `a ? b : c`) so `|b` or `/b` is not read as
   a TLV scope. Escape Verilog `$` system tasks as `\$clog2`, `\$display`.
-- Keep memory arrays, module instantiations, generate blocks and signed or
-  user-typed signals as Verilog in `\SV_plus`.
+- Keep memory arrays, module instantiations, `generate for` loops and signed
+  or user-typed signals as Verilog in `\SV_plus`. The body of a
+  `generate if` becomes pipesignals, with arms selected by a ternary on the
+  parameter (`$x = (W == 1) ? $x_w1 : $x_w4;`).
 - Statements are declarative and order-free.
 
 ## File skeleton

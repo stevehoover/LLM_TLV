@@ -114,7 +114,7 @@ def test_drop_port_lines():
 
 
 def test_drop_same_name_conflicts():
-    # serv_bufreg, Dec 16: the gate keeps a Verilog wire c_r in \SV_plus, so
+    # From serv_bufreg: the gate keeps a Verilog wire c_r in \SV_plus, so
     # EQY pairs gold c_r with gate c_r by name; the LLM line conflicts.
     lines = ["gold-match c_r DEFAULT_c_r0_a0", "gold-match data data",
              "gold-match cnt DEFAULT_cnt_a0", "gate-match DEFAULT_x_a0 lsb",

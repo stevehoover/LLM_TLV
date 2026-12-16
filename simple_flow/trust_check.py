@@ -54,7 +54,7 @@ def main():
     tlv = os.path.join(d, "converted.tlv")
     if os.path.exists(tlv):
         with open(tlv) as f:
-            out["quality"] = quality.measure(f.read())
+            out["quality"] = quality.measure(f.read(), open(original).read())
     if v["pass"] and not args.no_trust:
         m = trust.mutation_check(tdir, original, generated, args.top, lines,
                                  defines=args.define, seed=args.mutation_seed,

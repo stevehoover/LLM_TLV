@@ -49,9 +49,30 @@ def _eqy_job_hash(eqy):
     return sha256_file(p) if os.path.exists(p) else None
 
 
+def code_version():
+    """Commit of the simple_flow code, a dirty flag and a hash of the code."""
+    repo = os.path.dirname(HERE)
+    commit = _run(["git", "-C", repo, "rev-parse", "HEAD"])
+    dirty = subprocess.run(["git", "-C", repo, "status", "--porcelain", "--", HERE],
+                           capture_output=True, text=True).stdout.strip()
+    h = hashlib.sha256()
+    for p in sorted(glob.glob(os.path.join(HERE, "**", "*.py"), recursive=True)
+                    + glob.glob(os.path.join(HERE, "prompts", "*"))
+                    + glob.glob(os.path.join(HERE, "templates", "*"))):
+        if "/.tools/" in p or "__pycache__" in p:
+            continue
+        h.update(os.path.relpath(p, HERE).encode())
+        h.update(open(p, "rb").read())
+    return {"commit": commit, "dirty": bool(dirty), "code_sha256": h.hexdigest()}
+
+
 def collect(claude_cmd, system_prompt_path=None, compile_log_text=""):
     eqy = shutil.which("eqy")
     rec = {
+        "code": code_version(),
+        "auth": "api_key_env" if os.environ.get("ANTHROPIC_API_KEY") else "claude_login",
+        "z3": _run(["z3", "--version"]) if shutil.which("z3") else "not on PATH",
+        "yices": _run(["yices-smt2", "--version"]) if shutil.which("yices-smt2") else "not on PATH",
         "claude_cli": _run([claude_cmd, "--version"]),
         "yosys": _run(["yosys", "-V"]),
         # The local EQY build prints no version and its source checkout was

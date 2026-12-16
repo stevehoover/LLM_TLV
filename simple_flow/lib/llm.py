@@ -29,8 +29,8 @@ import time
 
 CLAUDE_CMD = os.environ.get("SIMPLE_FLOW_CLAUDE", "claude")
 # One headless claude call at a time on this machine, across all flow
-# processes: parallel `claude -p` runs can race the login refresh (Nov 25:
-# five at once, four failed). Every call takes an exclusive flock first.
+# processes: parallel `claude -p` runs can race the login refresh and fail.
+# Every call takes an exclusive flock first.
 LOCK_FILE = os.environ.get("SIMPLE_FLOW_CLAUDE_LOCK",
                            os.path.join(os.path.expanduser("~"), ".cache", "simple_flow_claude.lock"))
 
@@ -59,7 +59,7 @@ def available():
 
 def call(prompt, *, system, model, run_dir, label, resume=None, persist=False,
          max_budget_usd=None, timeout=900, tools="", allowed_tools=None, cwd=None,
-         system_file=None):
+         system_file=None, transcript=None):
     """Run one headless call. Returns (text, record).
 
     resume: a session id from an earlier call to continue that conversation.
@@ -71,14 +71,18 @@ def call(prompt, *, system, model, run_dir, label, resume=None, persist=False,
       always written to run_dir.
     system_file: read the system prompt from this file instead (used for
       long system prompts).
+    transcript: if set, run with --output-format stream-json --verbose and
+      save every event (tool calls and results included) to this path.
     """
     argv = [CLAUDE_CMD, "-p",
             "--tools", tools,
-            "--output-format", "json",
+            "--output-format", "stream-json" if transcript else "json",
             "--model", model,
             "--setting-sources", "",
             "--strict-mcp-config",
             "--disable-slash-commands"]
+    if transcript:
+        argv += ["--verbose"]
     if system_file:
         argv += ["--system-prompt-file", system_file]
     else:
@@ -112,13 +116,22 @@ def call(prompt, *, system, model, run_dir, label, resume=None, persist=False,
     record = {"label": label, "model_requested": model, "resume": resume,
               "wall_s": round(wall, 2), "returncode": proc.returncode,
               "prompt_chars": len(prompt), "tools": tools, "lock_wait_s": lock.waited,
+              "auth": "api_key_env" if os.environ.get("ANTHROPIC_API_KEY") else "claude_login",
               "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
               "system_sha256": hashlib.sha256(
                   (open(system_file).read() if system_file else system).encode()).hexdigest()}
     data = None
     try:
-        data = json.loads(proc.stdout)
-    except (json.JSONDecodeError, ValueError):
+        if transcript:
+            with open(transcript, "w") as f:
+                f.write(proc.stdout)
+            events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+            data = next(e for e in reversed(events) if e.get("type") == "result")
+            init = next((e for e in events if e.get("subtype") == "init"), {})
+            record["api_key_source"] = init.get("apiKeySource")
+        else:
+            data = json.loads(proc.stdout)
+    except (json.JSONDecodeError, ValueError, StopIteration):
         record["stdout_head"] = proc.stdout[:2000]
         record["stderr_head"] = proc.stderr[:2000]
 

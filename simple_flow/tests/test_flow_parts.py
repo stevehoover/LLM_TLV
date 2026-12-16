@@ -23,7 +23,7 @@ def write(path, text):
     return path
 
 
-# The serv_bufreg failure from the Dec 16 baseline, reduced: the TLV says
+# A serv_bufreg compile failure, reduced: the TLV says
 # 2*W, SandPiper emits 2W, Yosys reports a syntax error on the .sv line.
 TLV = """\\m5_TLV_version 1d: tl-x.org
 \\m5
@@ -124,8 +124,8 @@ def test_mutation_candidates():
             assert mutate.apply(MUT_SRC, c)[1]["line"] == 5, (kind, c)
 
 
-# serv_compdec, Dec 16: every statement spans several lines; v1 of the
-# mutator only looked at single-line statements and found no site.
+# From serv_compdec: every statement spans several lines; a line-based
+# mutator finds no site there.
 MULTI = """module m(input wire [31:0] i, input wire clk, output wire [31:0] o);
 // ---------- Generated Code Ends ----------
          assign c0[31:0] =
@@ -183,7 +183,7 @@ endmodule
 
 
 def test_netlist_liveness():
-    # serv_bufreg, Dec 16: a mutant inside the inactive generate branch
+    # From serv_bufreg: a mutant inside the inactive generate branch
     # cannot change behavior; the site picker must see that from Yosys.
     if not shutil.which("yosys"):
         print("  (skipped: no yosys)")
@@ -204,16 +204,19 @@ def test_quality_passthrough():
     real = ("\\m5_TLV_version 1d: tl-x.org\n\\SV\nmodule m(input wire a, output wire q);\n\\TLV\n"
             "   |default\n      @0\n         $a = *a;\n         $x = $a ^ 1'b1;\n"
             "         <<1$r = $x;\n         *q = $r;\n\\SV\nendmodule\n")
-    q = quality.measure(real)
-    assert (q["pipesignal_assigns"], q["logic_pipesignals"], q["assigns"]) == (3, 2, 0), q
-    assert not q["passthrough"]
+    orig = ("module m(input wire a, output wire q);\n  wire x = a ^ 1'b1;\n  reg r;\n"
+            "  always @(posedge clk) r <= x;\n  assign q = r;\nendmodule\n")
+    q = quality.measure(real, orig)
+    assert (q["tlv_logic_assigns"], q["tlv_in_conn"], q["sv_logic_stmts"]) == (2, 1, 0), q
+    assert q["tlv_share"] == 1.0 and q["verbatim_share"] == 0.0 and not q["passthrough"], q
     fake = ("\\m5_TLV_version 1d: tl-x.org\n\\SV\nmodule m(input wire a, output wire q);\n\\TLV\n"
             "   |default\n      @0\n         $a = *a;\n         \\SV_plus\n"
             "            assign x = a ^ 1'b1;\n            always @(posedge clk) r <= x;\n"
             "            assign q = r;\n\\SV\nendmodule\n")
-    q = quality.measure(fake)
-    assert (q["logic_pipesignals"], q["assigns"], q["svplus_lines"], q["verilog_statements"]) == (0, 2, 3, 3), q
-    assert q["passthrough"]
+    q = quality.measure(fake, orig)
+    assert q["tlv_logic_assigns"] == 0 and q["sv_logic_stmts"] == 3 and q["assigns"] == 2, q
+    assert q["passthrough"] and q["gate"] == "REJECT", q
+    assert any(h.startswith("tlv_share=0") for h in q["hard_fails"]), q
 
 
 def _req(d):
@@ -226,12 +229,27 @@ def _req(d):
                                     verdict={"failing_partitions": []}, match_lines=[])
 
 
-def _with_agent(action):
-    """Replace llm.call with a stub that acts on the sandbox (its cwd)."""
+def _transcript(events):
+    import json
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
+def _tool(uid, name, inp, is_error):
+    return [{"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": uid, "name": name, "input": inp}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": uid, "is_error": is_error, "content": "x"}]}}]
+
+
+def _with_agent(action, events=None):
+    """Replace llm.call with a stub that acts on the sandbox (its cwd) and
+    writes a stream-json transcript."""
     real = llm.call
 
     def fake(prompt, **kw):
         action(kw["cwd"])
+        if kw.get("transcript") and events is not None:
+            write(kw["transcript"], _transcript(events(kw["cwd"])))
         return "root cause: x", {}
     llm.call = fake
     return real
@@ -249,7 +267,7 @@ def test_debug_agent_guard():
     ]:
         d = tempfile.mkdtemp()
         req = _req(d)
-        real = _with_agent(action)
+        real = _with_agent(action, lambda c: _tool("t1", "Read", {"file_path": c + "/original.sv"}, False))
         try:
             res = debug_agent.run(req, d, prompt_text="p", system="s", model="m", round_no=1)
         finally:
@@ -261,6 +279,33 @@ def test_debug_agent_guard():
             assert open(res.tlv_path).read() == "new\n"
         # The run dir's own converted.tlv is never touched by the agent.
         assert open(os.path.join(d, "converted.tlv")).read() == "old\n", name
+
+
+def test_debug_agent_read_confinement():
+    edit = lambda c: write(os.path.join(c, "converted.tlv"), "new\n")
+    outside = "/Users/x/serv/tlv/serv_m/feved.tlv"
+    cases = [
+        # (name, transcript events, expected action)
+        ("inside_only", lambda c: _tool("a", "Read", {"file_path": "original.sv"}, False)
+            + _tool("b", "Grep", {"pattern": "x", "path": "."}, False), "tlv"),
+        ("outside_denied", lambda c: _tool("a", "Read", {"file_path": outside}, True), "tlv"),
+        ("outside_read", lambda c: _tool("a", "Read", {"file_path": outside}, False), "none"),
+        ("parent_read", lambda c: _tool("a", "Read", {"file_path": "../summary.json"}, False), "none"),
+        ("outside_glob", lambda c: _tool("a", "Glob", {"pattern": "*.tlv", "path": "/Users/x"}, False), "none"),
+        ("dotdot_glob", lambda c: _tool("a", "Glob", {"pattern": "../*"}, False), "none"),
+        ("no_transcript", None, "none"),
+    ]
+    for name, events, want in cases:
+        d = tempfile.mkdtemp()
+        req = _req(d)
+        real = _with_agent(edit, events)
+        try:
+            res = debug_agent.run(req, d, prompt_text="p", system="s", model="m", round_no=1)
+        finally:
+            llm.call = real
+        assert res.action == want, (name, res)
+        if want == "none":
+            assert "discarded" in res.notes, (name, res)
 
 
 if __name__ == "__main__":

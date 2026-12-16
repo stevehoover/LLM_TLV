@@ -1,14 +1,19 @@
-"""Step 4 failure path: Verilog-level debug agent (v2).
+"""Step 4 failure path: Verilog-level debug agent.
 
-On an EQY failure the flow calls `claude -p` WITH tools (Read, Glob, Grep,
-and Edit restricted to converted.tlv) in a sandbox directory inside the run
-directory: debug_round_<N>/. The sandbox holds copies of the original
+On an EQY failure the flow calls `claude -p` WITH tools in a sandbox
+directory inside the run directory, debug_round_<N>/, with permission mode
+dontAsk and only these allow rules: Read(./**), Glob(./**), Grep(./**) and
+Edit(./converted.tlv). Reads outside the sandbox (for example the old
+proven TL-Verilog next to the original Verilog) are denied. The sandbox holds copies of the original
 Verilog, the TL-Verilog, the generated Verilog, the .eqy file, the match
 lines, and the logs of the failing EQY partitions.
 
-The agent may change converted.tlv only. After it returns, the flow hashes
-every file in the sandbox: if anything other than converted.tlv was
-created, changed or deleted, the round is discarded and fails. The agent
+The agent may change converted.tlv only. After it returns, the flow (1)
+hashes every file in the sandbox: if anything other than converted.tlv was
+created, changed or deleted, the round is discarded; (2) reads the saved
+session transcript (debug_transcript_<N>.jsonl in the run dir) and
+discards the round if any tool call that succeeded named a path outside
+the sandbox. Denied attempts are logged. The agent
 never decides pass or fail; the flow recompiles, rematches and reruns EQY
 itself (simple_flow.py). Rounds are capped by the caller (default 2).
 """
@@ -24,7 +29,8 @@ from . import llm
 
 EDITABLE = "converted.tlv"
 TOOLS = "Read,Edit,Glob,Grep"
-ALLOWED = ["Read", "Glob", "Grep", f"Edit(./{EDITABLE})"]
+ALLOWED = ["Read(./**)", "Glob(./**)", "Grep(./**)", f"Edit(./{EDITABLE})"]
+PATH_KEYS = ("file_path", "path", "notebook_path")
 
 
 @dataclass
@@ -64,6 +70,46 @@ def snapshot(d):
 def changed(before, after):
     keys = set(before) | set(after)
     return sorted(k for k in keys if before.get(k) != after.get(k))
+
+
+def audit_transcript(transcript, sandbox):
+    """Tool calls in a stream-json transcript that named a path outside the
+    sandbox. Returns (outside_ok, outside_denied): calls whose result was
+    not an error (the agent got data) and calls that were refused."""
+    import json as _json
+    sandbox = os.path.realpath(sandbox)
+    uses, errors = {}, {}
+    with open(transcript) as f:
+        for line in f:
+            try:
+                ev = _json.loads(line)
+            except ValueError:
+                continue
+            msg = ev.get("message") or {}
+            for c in msg.get("content") or []:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use":
+                    uses[c.get("id")] = (c.get("name"), c.get("input") or {})
+                elif c.get("type") == "tool_result":
+                    errors[c.get("tool_use_id")] = bool(c.get("is_error"))
+
+    def outside(p):
+        if not isinstance(p, str) or not p:
+            return False
+        full = os.path.realpath(p if os.path.isabs(p) else os.path.join(sandbox, p))
+        return not (full == sandbox or full.startswith(sandbox + os.sep))
+
+    ok, denied = [], []
+    for uid, (name, inp) in uses.items():
+        paths = [inp.get(k) for k in PATH_KEYS if inp.get(k)]
+        pat = inp.get("pattern") if name == "Glob" else None
+        if pat and (os.path.isabs(pat) or ".." in pat.split("/")):
+            paths.append(pat)
+        bad = [p for p in paths if outside(p)]
+        if bad:
+            (denied if errors.get(uid, True) else ok).append({"tool": name, "paths": bad})
+    return ok, denied
 
 
 def _copy_partition_logs(eqy_workdir, failing, dest, limit=12):
@@ -122,12 +168,22 @@ def run(req: DebugRequest, run_dir: str, *, prompt_text: str, system: str, model
         json.dump(asdict(req), f, indent=2)
 
     before = snapshot(sandbox)
+    transcript = os.path.join(run_dir, f"debug_transcript_{round_no}.jsonl")
     try:
         reply, rec = llm.call(prompt_text, system=system, model=model, run_dir=run_dir,
                               label=f"debug_{round_no}", tools=TOOLS, allowed_tools=ALLOWED,
-                              cwd=sandbox, max_budget_usd=max_budget_usd, timeout=timeout)
+                              cwd=sandbox, max_budget_usd=max_budget_usd, timeout=timeout,
+                              transcript=transcript)
     except llm.LLMError as e:
         return DebugResult(action="none", notes=f"agent call failed: {e}")
+    if not os.path.exists(transcript):
+        return DebugResult(action="none", notes="discarded: no session transcript, reads cannot be verified")
+    outside_ok, outside_denied = audit_transcript(transcript, sandbox)
+    with open(os.path.join(run_dir, f"debug_audit_{round_no}.json"), "w") as f:
+        json.dump({"outside_succeeded": outside_ok, "outside_denied": outside_denied}, f, indent=2)
+    if outside_ok:
+        return DebugResult(action="none",
+                           notes=f"discarded: agent accessed paths outside the sandbox: {outside_ok}")
     with open(os.path.join(run_dir, f"debug_reply_{round_no}.txt"), "w") as f:
         f.write(reply)
     after = snapshot(sandbox)

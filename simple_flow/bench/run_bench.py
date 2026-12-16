@@ -40,16 +40,18 @@ def load_set(path=os.path.join(HERE, "serv13.tsv")):
 def summary_row(out, m):
     p = os.path.join(out, m, "summary.json")
     if not os.path.exists(p):
-        return [m, "no_summary", "", "", "", "", "", "", "", ""]
+        return [m, "no_summary", "", "", "", "", "", "", "", "", ""]
     s = json.load(open(p))
     mut = s.get("mutation")
     cfg = s.get("configs") or {}
     return [m, s.get("final"), s.get("llm_calls"), s.get("llm_cost_usd"), s.get("wall_s"),
             s.get("eqy_partitions", ""), f"{mut['caught']}/{mut['total']}" if mut else "",
             f"{sum(cfg.values())}/{len(cfg)}" if cfg else "",
-            (f"{s['quality']['logic_pipesignals']}/{s['quality']['verilog_statements']}"
-             if s.get("quality") else ""),
-            s.get("eqy_recipe", "")]
+            (f"{s['quality']['gate']} tlv_share={s['quality']['tlv_share']} "
+             f"verbatim={s['quality']['verbatim_share']}" if s.get("quality") else ""),
+            s.get("eqy_recipe", ""),
+            ((s.get("provenance") or {}).get("code") or {}).get("commit", "")
+            + ("+dirty" if ((s.get("provenance") or {}).get("code") or {}).get("dirty") else "")]
 
 
 def main():
@@ -97,7 +99,7 @@ def main():
             print(m, rc, flush=True)
     with open(os.path.join(args.out, "SUMMARY.tsv"), "w") as f:
         f.write("module\tfinal\tcalls\tcost_usd\twall_s\tpartitions\tmutation\tconfigs"
-                "\tlogic_pipesignals/verilog_statements\trecipe\n")
+                "\tquality_gate\trecipe\tcode_commit\n")
         for r in rows:
             f.write("\t".join(str(x) for x in summary_row(args.out, r["module"])) + "\n")
     print(open(os.path.join(args.out, "SUMMARY.tsv")).read())

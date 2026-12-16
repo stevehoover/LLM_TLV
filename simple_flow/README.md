@@ -1,7 +1,6 @@
-# Simple flow: whole-module Verilog to TL-Verilog (v2)
+# Simple flow: whole-module Verilog to TL-Verilog
 
-A separate, minimal conversion flow, agreed with Steve Hoover on Dec 15 2026.
-It does not touch the step-by-step router in
+A separate, minimal conversion flow. It does not touch the step-by-step router in
 `desktop_agent_verilog_conversion/router`, which stays the fallback.
 
 ## Steps
@@ -44,19 +43,28 @@ agent's edit is what passed.
 ## Quality gate
 
 EQY proves behavior, not that the logic became TL-Verilog. `lib/quality.py`
-counts, on the final `.tlv`: pipesignal assignments in `\TLV` code, the
-same minus pure connections (`logic_pipesignals`; registers count as
-logic), lines inside `\SV_plus` and `always` blocks, `assign` statements,
-and `verilog_statements` (`assign`s plus `<=` assignments in `\SV_plus` and
-`always` blocks). PASS-THROUGH when `logic_pipesignals <
-verilog_statements` or `logic_pipesignals == 0`: that output is not a real
-conversion and never counts as PASS.
+scores the final `.tlv` with the metrics in `lib/tlv_metrics.py` (the
+quality audit's code). Two hard rules: `tlv_share >= 0.50` (TLV pipesignal
+logic assignments over those plus Verilog logic statements in `\SV` and
+`\SV_plus`, connections excluded) and `verbatim_share <= 0.094` (share of
+the original's logic lines copied unchanged). Failing either one makes the
+output PASS-THROUGH: not a real conversion, never PASS. Soft warnings: no
+TLV macro, Verilog internal declarations, more than 1 `*signal` read in TLV
+logic, more than 2 always blocks, `verilog_line_share > 0.176`. Every
+threshold is the worst value among the 13 serv conversions committed to the
+serv repo, so all of those pass; the thresholds are calibrated on serv leaf
+modules only.
 
 ## Reproducibility
 
 Each `calls.jsonl` line records the model id `claude -p` used (`models`,
-from its `modelUsage`), a sha256 of the prompt and of the system prompt.
-`summary.json` has `models_used` and `provenance`: `claude --version`,
+from its `modelUsage`), the auth mode, a sha256 of the prompt and of the
+system prompt, and the time spent waiting for the claude lock. All
+`claude -p` calls on the machine take one exclusive lock
+(`~/.cache/simple_flow_claude.lock`), so they never run in parallel.
+`summary.json` has `models_used` and `provenance`: the simple_flow commit,
+a dirty flag and a hash of its code, the auth mode, `claude --version`,
+z3 and yices versions,
 `yosys -V`, the sandpiper-saas client version (pip dist-info) and server
 version (from the compile log), sha256 of every file in `prompts/` and
 `templates/` and of the `--system-prompt` file, and for EQY the sha256 of
@@ -93,10 +101,15 @@ round builds `debug_round_<N>/` inside the run dir with copies of the
 original Verilog, `converted.tlv`, the generated Verilog, `check.eqy`, the
 match lines, the verdict and the failing partitions' SBY logs, then runs
 `claude -p` there with tools `Read,Edit,Glob,Grep`, permission mode
-`dontAsk` and the allow rules `Read Glob Grep Edit(./converted.tlv)`, so an
-edit of any other file is denied. After the call the flow hashes every file
-in the sandbox; if anything other than `converted.tlv` was created, changed
-or deleted, the round is discarded. A kept edit is compiled (a compile
+`dontAsk` and only the allow rules `Read(./**) Glob(./**) Grep(./**)
+Edit(./converted.tlv)`, so reads outside the sandbox (for example the old
+proven TL-Verilog next to the original) and edits of any other file are
+denied. The session is saved as `debug_transcript_<N>.jsonl` (stream-json).
+After the call the flow discards the round if any file other than
+`converted.tlv` in the sandbox was created, changed or deleted, if any tool
+call that succeeded named a path outside the sandbox
+(`debug_audit_<N>.json` lists those and the denied attempts), or if the
+transcript is missing. A kept edit is compiled (a compile
 failure goes to the next round as `compile.log`), matched by a fresh match
 call and checked by EQY (`eqy_out_debug_<N>/`).
 

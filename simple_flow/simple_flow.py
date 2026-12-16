@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simple Verilog -> TL-Verilog flow (v2). See README.md.
+"""Simple Verilog -> TL-Verilog flow. See README.md.
 
   1. convert   one LLM call converts the whole module to TL-Verilog
   2. compile   SandPiper + Yosys elaboration and lint; errors (mapped back to
@@ -365,7 +365,7 @@ def main():
     run.info["debug_rounds_used"] = rounds
     tlv_final = os.path.join(run.out, "converted.tlv")
     if os.path.exists(tlv_final):
-        run.info["quality"] = quality.measure(read(tlv_final))
+        run.info["quality"] = quality.measure(read(tlv_final), read(original))
     clog = sorted(glob.glob(os.path.join(run.out, "*.compile.log")))
     if clog:
         run.info["provenance"]["sandpiper_saas"] = provenance.sandpiper_versions(read(clog[0]))
@@ -373,7 +373,7 @@ def main():
         trusted, why = trust_step(args, run, original, generated, accepted)
         passthrough = run.info.get("quality", {}).get("passthrough", False)
         if passthrough:
-            why.append("PASS-THROUGH: fewer TL-Verilog logic statements than Verilog ones")
+            why.append("PASS-THROUGH: " + "; ".join(run.info["quality"]["hard_fails"]))
         run.info["not_pass_because"] = why
         suffix = "_after_debug" if rounds else ""
         if trusted and not passthrough:

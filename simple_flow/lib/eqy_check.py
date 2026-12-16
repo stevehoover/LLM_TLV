@@ -1,6 +1,6 @@
 """Steps 3 and 4: build the .eqy file and run EQY.
 
-Two safety rules (agreed Dec 15 2026):
+Two safety rules:
 
 1. The mapping LLM call may only contribute match lines. Every line it
    returns is checked against MATCH_LINE; anything else (section headers,

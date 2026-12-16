@@ -1,90 +1,55 @@
 """Quality gate: is the TL-Verilog a real conversion or Verilog passed through?
 
 EQY proves behavior, not that the logic moved into TL-Verilog. A file that
-keeps its logic as Verilog `assign`s and `always` blocks inside \\SV_plus can
-pass EQY while converting nothing. Counted on the .tlv file:
+keeps its logic as Verilog inside \\SV_plus can pass EQY while converting
+nothing. Metrics come from lib/tlv_metrics.py (the quality audit's code).
 
-  pipesignal_assigns   statements in \\TLV code (outside \\SV_plus) that
-                       assign a pipesignal: `$x = ...;`, `<<1$x = ...;`
-  logic_pipesignals    the same, minus pure connections (`$x = *port;` or
-                       `$x = $y;`, not registers) with nothing else on the right
-  verilog_lines        non-blank, non-comment lines inside \\SV_plus blocks,
-                       plus lines of `always` blocks in \\SV regions
-  assigns              `assign` statements anywhere in the file
-  verilog_statements   assigns plus nonblocking `<=` assignments inside
-                       \\SV_plus blocks and `always` blocks
+Two HARD rules; either one failing makes the output PASS-THROUGH, which is
+not a real conversion and never counts as PASS:
+  tlv_share      >= 0.50   TLV pipesignal logic assignments / (those +
+                           Verilog logic statements in \\SV and \\SV_plus);
+                           pure connections excluded
+  verbatim_share <= 0.094  share of the original's logic lines (12+ chars)
+                           that appear unchanged in the output
+SOFT rules are warnings only: TLV macro present, no Verilog internal
+declarations, at most 1 `*signal` read in TLV logic, at most 2 always
+blocks, verilog_line_share <= 0.176.
 
-Rule (applied to every output, stated in RESULTS): PASS-THROUGH when
-logic_pipesignals < verilog_statements (or is 0), i.e. fewer TL-Verilog
-logic statements than Verilog ones. A PASS-THROUGH output is not a real
-conversion and never counts as PASS.
+Every threshold is the worst value among the 13 serv conversions committed
+to the serv repo (the old incremental flow's final files), so each of those
+passes by construction. They are calibrated on serv leaf modules only.
 """
 
-import re
+from . import tlv_metrics
 
-PIPE_ASSIGN = re.compile(r"^\s*(?:<<\d+)?\$[A-Za-z_]\w*(?:\[[^\]]*\])?\s*=(?!=)")
-CONNECTION = re.compile(r"^\s*\$[A-Za-z_]\w*(?:\[[^\]]*\])?\s*=\s*"
-                        r"(?:\*[A-Za-z_]\w*|\$[A-Za-z_]\w*)(?:\[[^\]]*\])?\s*;\s*(//.*)?$")
-NONBLOCKING = re.compile(r"[\w\]}]\s*<=(?!=)")
-REGION = re.compile(r"^\\(TLV|SV|m5|SV_plus)\b")
-
-
-def _strip_comment(line):
-    return line.split("//", 1)[0]
+HARD = {"tlv_share": ("min", 0.50), "verbatim_share": ("max", 0.094)}
+SOFT = {"verilog_line_share": ("max", 0.176), "tlv_macro_defs": ("min", 1),
+        "verilog_internal_decls": ("max", 0), "star_refs_in_tlv_logic": ("max", 1),
+        "always_blocks": ("max", 2)}
 
 
-def measure(tlv_text):
-    lines = tlv_text.splitlines()
-    region = None
-    svplus_indent = None
-    in_block_comment = False
-    always_depth = None
-    m = {"pipesignal_assigns": 0, "logic_pipesignals": 0, "verilog_lines": 0,
-         "svplus_lines": 0, "always_lines": 0, "assigns": 0, "procedural_assigns": 0}
-    for raw in lines:
-        line = raw.rstrip()
-        stripped = line.strip()
-        if in_block_comment:
-            if "*/" in stripped:
-                in_block_comment = False
-            continue
-        if stripped.startswith("/*") and "*/" not in stripped:
-            in_block_comment = True
-            continue
-        top = REGION.match(line)
-        if top and not line.startswith(" "):
-            region = top.group(1)
-            svplus_indent = None
-            continue
-        code = _strip_comment(line)
-        if not code.strip():
-            continue
-        m["assigns"] += len(re.findall(r"\bassign\b", code))
-        indent = len(line) - len(line.lstrip(" "))
-        if region == "TLV":
-            if svplus_indent is not None and indent <= svplus_indent:
-                svplus_indent = None
-            if svplus_indent is not None:
-                m["svplus_lines"] += 1
-                m["procedural_assigns"] += len(NONBLOCKING.findall(code))
-                continue
-            if stripped.startswith("\\SV_plus"):
-                svplus_indent = indent
-                continue
-            if PIPE_ASSIGN.match(code):
-                m["pipesignal_assigns"] += 1
-                if not CONNECTION.match(line):
-                    m["logic_pipesignals"] += 1
-        elif region == "SV":
-            if always_depth is None and re.search(r"\balways(_ff|_comb|_latch)?\b", code):
-                always_depth = 0
-            if always_depth is not None:
-                m["always_lines"] += 1
-                m["procedural_assigns"] += len(NONBLOCKING.findall(code))
-                always_depth += len(re.findall(r"\bbegin\b", code)) - len(re.findall(r"\bend\b", code))
-                if always_depth <= 0 and (";" in code or re.search(r"\bend\b", code)):
-                    always_depth = None
-    m["verilog_lines"] = m["svplus_lines"] + m["always_lines"]
-    m["verilog_statements"] = m["assigns"] + m["procedural_assigns"]
-    m["passthrough"] = m["logic_pipesignals"] < m["verilog_statements"] or m["logic_pipesignals"] == 0
+def _check(m, table):
+    bad = []
+    for k, (d, t) in table.items():
+        v = m[k]
+        if (d == "min" and v < t) or (d == "max" and v > t):
+            bad.append(f"{k}={v:g} ({'>=' if d == 'min' else '<='} {t:g})")
+    return bad
+
+
+def measure(tlv_text, orig_text=None):
+    m, _ = tlv_metrics.analyze(tlv_text)
+    if orig_text is not None:
+        m["verbatim_share"], m["verbatim_pool"] = tlv_metrics.verbatim_share(orig_text, tlv_text)
+    else:
+        m["verbatim_share"], m["verbatim_pool"] = 0.0, 0
+    hard, soft = _check(m, HARD), _check(m, SOFT)
+    # The counts asked for in the results table.
+    m["pipesignal_assigns"] = m["tlv_logic_assigns"] + m["tlv_in_conn"]
+    m["sv_plus_and_always_lines"] = m["svplus_code_lines"] + m["sv_body_code_lines"]
+    m["assigns"] = m["assign_kw"]
+    m["gate"] = "REJECT" if hard else ("PASS_WITH_WARNINGS" if soft else "PASS")
+    m["hard_fails"] = hard
+    m["soft_warnings"] = soft
+    m["passthrough"] = bool(hard)
     return m
