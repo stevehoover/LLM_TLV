@@ -34,11 +34,36 @@ A separate, minimal conversion flow. It does not touch the step-by-step router i
    the parameter configurations (below), plus the quality gate
    (`lib/quality.py`).
 
-`summary.json` "final": `pass` only when EQY passed, all 3 mutants were
-caught, every `--config` passed and the output is not PASS-THROUGH;
+`summary.json` "final": `pass` only when EQY passed, the clock check
+passed, all 3 mutants were caught, every `--config` passed and the output
+is not PASS-THROUGH;
 `eqy_pass_trust_failed` (reasons in `not_pass_because`) or
 `eqy_pass_passthrough` otherwise; `_after_debug` is appended when the debug
 agent's edit is what passed.
+
+## Structural soundness checks
+
+`lib/soundness.py`, both PASS requirements:
+
+- **Clock check.** EQY's SBY strategy maps every flop to one global clock,
+  so a gate whose flops are clocked by the wrong 1-bit net (for example
+  `wire clk = i_signed;`) still passes EQY. The check lists the (clock
+  net, polarity) of every flop, latch and memory write port on both sides
+  after `flatten; proc -ifx; opt_clean` and fails if the gate uses a pair
+  gold does not, or if only one side has flops.
+- **Directive check.** The proof reads both sides with `read_verilog
+  -formal` (FORMAL defined, SYNTHESIS not), and SandPiper copies
+  preprocessor directives into its output. `` `ifdef``, `` `ifndef``,
+  `` `elsif``, `` `define`` and `` `include`` are rejected in
+  `converted.tlv` and in the generated Verilog outside SandPiper's own
+  header block. This runs in the compile step, so the fix loop and the
+  debug agent see it as a compile error.
+
+Known limits that remain: memories under recipe main (EQY's partitioner
+stops on them, so no memory design can pass), the FORMAL-only proof of
+SandPiper's own header configuration, and the 3-mutant check, which is
+weak (Yosys `mutate` with 20 mutants is the proposed replacement and is
+not wired in).
 
 ## Quality gate
 

@@ -18,7 +18,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from lib import eqy_check, quality, trust  # noqa: E402
+from lib import eqy_check, quality, soundness, trust  # noqa: E402
 from simple_flow import tool_path  # noqa: E402
 
 
@@ -51,7 +51,10 @@ def main():
     v = eqy_check.run_eqy(eqy_file, os.path.join(tdir, "eqy_out"), lines)
     out = {"recipe": args.recipe, "eqy_pass": v["pass"], "partitions": v["partitions"], "reasons": v["reasons"],
            "dropped_lines": [l for l, _ in dropped]}
+    out["clock_check"] = soundness.clock_check(original, generated, args.top, args.define)
     tlv = os.path.join(d, "converted.tlv")
+    out["directive_check"] = soundness.directive_check(
+        open(tlv).read() if os.path.exists(tlv) else "", open(generated).read())
     if os.path.exists(tlv):
         with open(tlv) as f:
             out["quality"] = quality.measure(f.read(), open(original).read())

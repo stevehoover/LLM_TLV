@@ -34,7 +34,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from lib import debug_agent, eqy_check, handoff, llm, provenance, quality, sandpiper, trust  # noqa: E402
+from lib import debug_agent, eqy_check, handoff, llm, provenance, quality, sandpiper, soundness, trust  # noqa: E402
 
 TOOLS = os.environ.get("SIMPLE_FLOW_TOOLS", os.path.join(HERE, ".tools"))
 
@@ -99,6 +99,13 @@ def compile_one(run, tlv, gen, top, original, label):
     t0 = time.time()
     ok, log = sandpiper.compile_tlv(tlv, gen, top, os.path.join(run.out, "compile"),
                                     reference_sv=original)
+    if ok:
+        dc = soundness.directive_check(read(tlv), read(gen))
+        if not dc["pass"]:
+            ok = False
+            log += ("\nlint: preprocessor directives are not allowed (the proof reads the design "
+                    "with FORMAL defined, so a directive can hide logic from it): "
+                    + "; ".join(dc["directives"]) + "\n")
     with open(os.path.splitext(gen)[0] + ".compile.log", "w") as f:
         f.write(log)
     run.step("compile", "pass" if ok else "fail", attempt=label, wall_s=round(time.time() - t0, 1))
@@ -119,6 +126,10 @@ def convert_and_compile(args, run, original, system):
             run.step("compile", "blocked_tos", detail=str(e))
             return None, "blocked_tos"
         if not ok:
+            if args.debug_rounds > 0:
+                run.supplied_compile_log = read(os.path.splitext(gen)[0] + ".compile.log")
+                shutil.copy(tlv, os.path.join(run.out, "converted.tlv"))
+                return None, "supplied_tlv_does_not_compile_to_debug"
             return None, "supplied_tlv_does_not_compile"
         shutil.copy(tlv, os.path.join(run.out, "converted.tlv"))
         shutil.copy(gen, os.path.join(run.out, "generated.sv"))
@@ -211,6 +222,13 @@ def trust_step(args, run, original, generated, accepted):
     """Returns (ok, why): ok if every trust gate that counts toward PASS held
     (3/3 mutants caught, every --config proven)."""
     ok, why = True, []
+    cc = soundness.clock_check(original, generated, args.top, args.define, args.params)
+    run.info["clock_check"] = cc
+    run.step("clock_check", "pass" if cc["pass"] else "fail",
+             detail="" if cc["pass"] else f"gate-only clocks {cc.get('gate_only')} {cc.get('error', '')[:300]}")
+    if not cc["pass"]:
+        ok = False
+        why.append("clock check: gate clocks flops from a net gold does not")
     if args.mutations:
         m = trust.mutation_check(run.out, original, generated, args.top, accepted,
                                  defines=args.define, params=args.params, seed=args.mutation_seed,
@@ -239,7 +257,8 @@ def trust_step(args, run, original, generated, accepted):
     return ok, why
 
 
-def debug_loop(args, run, original, generated, eqy_file, verdict, accepted, conv_system):
+def debug_loop(args, run, original, generated, eqy_file, verdict, accepted, conv_system,
+               compile_log=""):
     """Up to --debug-rounds agent rounds. Returns (generated, accepted, verdict, rounds_used)."""
     sys_text = read(os.path.join(HERE, "prompts", "debug_system.md"))
     if conv_system != read(os.path.join(HERE, "prompts", "system.md")):
@@ -248,7 +267,7 @@ def debug_loop(args, run, original, generated, eqy_file, verdict, accepted, conv
         top=args.top, original_sv=original, generated_sv=generated,
         converted_tlv=os.path.join(run.out, "converted.tlv"), eqy_file=eqy_file,
         eqy_workdir=verdict["workdir"], verdict=verdict,
-        match_lines=accepted)
+        match_lines=accepted, compile_log=compile_log[-12000:])
     for r in range(1, args.debug_rounds + 1):
         compile_note = ("- `compile.log`: your previous edit did not compile; this is the log.\n"
                         if req.compile_log else "")
@@ -337,6 +356,7 @@ def main():
         run.save(final="preflight_fail")
         return 2
 
+    verdict, rounds = None, 0
     if args.gen_sv:
         generated = os.path.join(run.out, "generated.sv")
         shutil.copy(args.gen_sv, generated)
@@ -344,6 +364,19 @@ def main():
         run.step("compile", "skipped")
     else:
         generated, why = convert_and_compile(args, run, original, conv_system)
+        if why == "supplied_tlv_does_not_compile_to_debug":
+            verdict = {"pass": False, "reasons": ["the TL-Verilog does not compile; see compile.log"],
+                       "failing_partitions": [], "workdir": ""}
+            generated, accepted, verdict, rounds = debug_loop(
+                args, run, original, os.path.join(run.out, "attempt_0.sv"),
+                os.path.join(run.out, "check.eqy"), verdict, [], conv_system,
+                compile_log=run.supplied_compile_log)
+            if not verdict["pass"]:
+                handoff.write(run.out, args.top, args.verilog, "; ".join(verdict["reasons"]), args.serv_dir)
+                run.info["debug_rounds_used"] = rounds
+                run.save(final="compile_fail_after_debug")
+                return 1
+            why = "ok"
         if generated is None:
             if why == "blocked_tos":
                 print("\nSTOPPED: accept the SandPiper Terms of Service yourself, then rerun:\n  "
@@ -353,14 +386,13 @@ def main():
             run.save(final=why)
             return 1
 
-    accepted = match_step(args, run, original, generated, run.system_default, run.gold_names)
-    if accepted is None:
-        run.save(final="match_llm_error")
-        return 1
-
-    eqy_file, verdict = run_eqy_step(args, run, original, generated, accepted)
-    rounds = 0
-    if not verdict["pass"] and args.debug_rounds > 0 and not args.gen_sv:
+    if verdict is None:
+        accepted = match_step(args, run, original, generated, run.system_default, run.gold_names)
+        if accepted is None:
+            run.save(final="match_llm_error")
+            return 1
+        eqy_file, verdict = run_eqy_step(args, run, original, generated, accepted)
+    if not verdict["pass"] and args.debug_rounds > 0 and not args.gen_sv and not rounds:
         generated, accepted, verdict, rounds = debug_loop(args, run, original, generated, eqy_file,
                                                           verdict, accepted, conv_system)
     run.info["debug_rounds_used"] = rounds
