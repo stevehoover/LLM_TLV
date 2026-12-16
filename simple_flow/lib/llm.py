@@ -18,13 +18,35 @@ Flags used (Claude Code 2.1.x, from `claude --help`):
   --max-budget-usd <x>     per-call spending cap
 """
 
+import fcntl
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
 
 CLAUDE_CMD = os.environ.get("SIMPLE_FLOW_CLAUDE", "claude")
+# One headless claude call at a time on this machine, across all flow
+# processes: parallel `claude -p` runs can race the login refresh (Nov 25:
+# five at once, four failed). Every call takes an exclusive flock first.
+LOCK_FILE = os.environ.get("SIMPLE_FLOW_CLAUDE_LOCK",
+                           os.path.join(os.path.expanduser("~"), ".cache", "simple_flow_claude.lock"))
+
+
+class _ClaudeLock:
+    def __enter__(self):
+        os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+        self.f = open(LOCK_FILE, "a")
+        t0 = time.time()
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        self.waited = round(time.time() - t0, 2)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
 
 
 class LLMError(RuntimeError):
@@ -36,20 +58,35 @@ def available():
 
 
 def call(prompt, *, system, model, run_dir, label, resume=None, persist=False,
-         max_budget_usd=None, timeout=900):
+         max_budget_usd=None, timeout=900, tools="", allowed_tools=None, cwd=None,
+         system_file=None):
     """Run one headless call. Returns (text, record).
 
     resume: a session id from an earlier call to continue that conversation.
     persist: keep the session on disk so a later call can resume it.
+    tools: built-in tools to enable ("" = none, the default). With tools,
+      allowed_tools lists the permission rules that are pre-approved; the
+      call runs in --permission-mode dontAsk, so anything else is denied.
+    cwd: working directory of the call (default run_dir). calls.jsonl is
+      always written to run_dir.
+    system_file: read the system prompt from this file instead (used for
+      long system prompts).
     """
     argv = [CLAUDE_CMD, "-p",
-            "--tools", "",
+            "--tools", tools,
             "--output-format", "json",
             "--model", model,
-            "--system-prompt", system,
             "--setting-sources", "",
             "--strict-mcp-config",
             "--disable-slash-commands"]
+    if system_file:
+        argv += ["--system-prompt-file", system_file]
+    else:
+        argv += ["--system-prompt", system]
+    if tools:
+        argv += ["--permission-mode", "dontAsk"]
+        if allowed_tools:
+            argv += ["--allowedTools", *allowed_tools]
     if resume:
         argv += ["--resume", resume]
     elif not persist:
@@ -57,14 +94,27 @@ def call(prompt, *, system, model, run_dir, label, resume=None, persist=False,
     if max_budget_usd:
         argv += ["--max-budget-usd", str(max_budget_usd)]
 
+    lock = _ClaudeLock()
+    lock.__enter__()
     t0 = time.time()
-    proc = subprocess.run(argv, input=prompt, capture_output=True, text=True,
-                          timeout=timeout, cwd=run_dir)
+    try:
+        proc = subprocess.run(argv, input=prompt, capture_output=True, text=True,
+                              timeout=timeout, cwd=cwd or run_dir)
+    except subprocess.TimeoutExpired:
+        lock.__exit__()
+        with open(os.path.join(run_dir, "calls.jsonl"), "a") as f:
+            f.write(json.dumps({"label": label, "model_requested": model, "timeout_s": timeout,
+                                "wall_s": round(time.time() - t0, 2)}) + "\n")
+        raise LLMError(f"claude -p call '{label}' timed out after {timeout}s")
     wall = time.time() - t0
+    lock.__exit__()
 
     record = {"label": label, "model_requested": model, "resume": resume,
               "wall_s": round(wall, 2), "returncode": proc.returncode,
-              "prompt_chars": len(prompt)}
+              "prompt_chars": len(prompt), "tools": tools, "lock_wait_s": lock.waited,
+              "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+              "system_sha256": hashlib.sha256(
+                  (open(system_file).read() if system_file else system).encode()).hexdigest()}
     data = None
     try:
         data = json.loads(proc.stdout)
@@ -95,6 +145,23 @@ def call(prompt, *, system, model, run_dir, label, resume=None, persist=False,
     if data is None or proc.returncode != 0 or data.get("is_error"):
         raise LLMError(f"claude -p call '{label}' failed (rc={proc.returncode}); see calls.jsonl")
     return data.get("result") or "", record
+
+
+_FILE_BLOCK = re.compile(r"^===FILE:\s*(\S+?)\s*===\s*$\n(.*?)^===END===\s*$", re.M | re.S)
+
+
+def extract_tlv(text):
+    """The TL-Verilog file from a conversion reply. Accepts a ```tlv fence
+    (the user prompt's format) or `===FILE: <name>.tlv===` ... `===END===`
+    blocks (the format the long system prompt asks for)."""
+    files = {name: body for name, body in _FILE_BLOCK.findall(text)}
+    tlv = [b for n, b in files.items() if n.endswith(".tlv")]
+    if tlv:
+        body = max(tlv, key=len)
+        if "```" in body:  # a fence inside the file block
+            body = extract_block(body, must_start="\\m5_TLV_version")
+        return body.strip("\n") + "\n"
+    return extract_block(text, must_start="\\m5_TLV_version")
 
 
 def extract_block(text, must_start=None):

@@ -66,7 +66,16 @@ def test_template_sections_fixed():
     text = open(p).read()
     sections = [l for l in text.splitlines() if l.startswith("[")]
     assert sections == ["[gold]", "[gate]", "[script]", "[match top]", "[collect *]",
-                        "[strategy sby_seq]"], sections
+                        "[partition *]", "[strategy sby_seq]"], sections
+    assert "@" not in text, text  # every placeholder filled
+    # Recipe "main" = the [script] of origin/main fev/fev.eqy, uncommented lines.
+    script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert script == ["hierarchy -top top -check", "flatten", "proc -ifx", "clean",
+                      "setundef -anyseq"], script
+    eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"], recipe="prep")
+    text = open(p).read()
+    script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert script == ["prep -top top -flatten", "setundef -anyseq"], script
 
 
 def test_verdicts():
@@ -85,6 +94,81 @@ def test_verdicts():
     m2 = "# [top] gold-match a b\n# [*] gold-match *\ntop clk clk\n"
     v = eqy_check.read_verdict(fake_workdir(matched=m2), 0, ["gold-match a b"])
     assert not v["pass"] and v["match_lines_unresolved"] == ["gold-match a b"], v
+
+
+def test_drop_port_lines():
+    gold = {"clk", "i_a", "o_iscomp", "o_dat"}
+    gate = {"clk", "i_a", "o_iscomp", "o_dat"}
+    lines = ["gold-match o_iscomp DEFAULT_iscomp_a0",   # gold side is a port
+             "gold-match comp_instr DEFAULT_comp_instr_a0",
+             "gate-match o_iscomp iscomp_r",            # gate side is a port
+             "gold-match o_dat[3] DEFAULT_dat_a0[3]",    # bit select of a port
+             "gold-nomatch o_*",                         # wildcard hits ports
+             "gate-nomatch DEFAULT_tmp_n1",
+             "gold-match \\o_iscomp x"]                  # escaped port name
+    kept, dropped = eqy_check.drop_port_lines(lines, gold, gate)
+    assert kept == ["gold-match comp_instr DEFAULT_comp_instr_a0",
+                    "gate-nomatch DEFAULT_tmp_n1"], kept
+    assert [l for l, _ in dropped] == [lines[0], lines[2], lines[3], lines[4], lines[6]], dropped
+    assert "gold name o_iscomp is a top-level port" in dropped[0][1]
+
+
+def test_drop_same_name_conflicts():
+    # serv_bufreg, Dec 16: the gate keeps a Verilog wire c_r in \SV_plus, so
+    # EQY pairs gold c_r with gate c_r by name; the LLM line conflicts.
+    lines = ["gold-match c_r DEFAULT_c_r0_a0", "gold-match data data",
+             "gold-match cnt DEFAULT_cnt_a0", "gate-match DEFAULT_x_a0 lsb",
+             "gold-match lsb DEFAULT_lsb_a0"]
+    gold_nets = {"c_r", "data", "cnt", "lsb"}
+    gate_nets = {"c_r", "data", "DEFAULT_c_r0_a0", "DEFAULT_cnt_a0", "DEFAULT_x_a0",
+                 "DEFAULT_lsb_a0", "lsb"}
+    kept, dropped = eqy_check.drop_port_lines(lines, set(), set(), gold_nets, gate_nets)
+    assert kept == ["gold-match data data", "gold-match cnt DEFAULT_cnt_a0"], kept
+    assert [l for l, _ in dropped] == [lines[0], lines[3], lines[4]], dropped
+    # Without net lists only ports are checked (old behavior).
+    kept, _ = eqy_check.drop_port_lines(lines, set(), set())
+    assert kept == lines
+
+
+def test_top_ports_and_params():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "m.sv")
+    touch(p, "module m #(parameter W=1) (input wire clk, input wire [W-1:0] i_a,"
+             " output wire [W-1:0] o_q);\n reg [W-1:0] r; always @(posedge clk) r <= i_a;"
+             " assign o_q = r;\nendmodule\n")
+    assert eqy_check.top_ports(p, "m") == {"clk", "i_a", "o_q"}
+    try:
+        eqy_check.top_ports(p, "not_there")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("missing top accepted")
+
+
+def test_params_in_template():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "x.eqy")
+    eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"],
+                        params=[("W", "4"), ("RESET_STRATEGY", '"NONE"')])
+    text = open(p).read()
+    script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert script[:3] == ["chparam -set W 4 top", 'chparam -set RESET_STRATEGY "NONE" top',
+                          "hierarchy -top top -check"], script
+    eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"])
+    assert open(p).read().split("[script]\n", 1)[1].startswith("hierarchy -top top -check")
+    for bad in [("W", "4; rm"), ("W;x", "4"), ("W", "a b")]:
+        try:
+            eqy_check.write_eqy(p, "g.sv", "t.sv", "top", [], params=[bad])
+        except ValueError:
+            continue
+        raise AssertionError(f"bad parameter accepted: {bad}")
+
+
+def test_counterexample_flag():
+    v = eqy_check.read_verdict(fake_workdir(status=(), part_status="FAIL"), 1)
+    assert not v["pass"] and v["counterexample"], v
+    v = eqy_check.read_verdict(fake_workdir(status=(), part_status="ERROR"), 1)
+    assert not v["pass"] and not v["counterexample"], v
 
 
 if __name__ == "__main__":

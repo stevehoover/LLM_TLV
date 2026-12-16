@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
-"""Simple Verilog -> TL-Verilog flow (v1). See README.md.
+"""Simple Verilog -> TL-Verilog flow (v2). See README.md.
 
   1. convert   one LLM call converts the whole module to TL-Verilog
-  2. compile   SandPiper (+ Yosys elaboration); errors go back to the same
-               conversion conversation, up to --max-fix retries
-  3. match     one LLM call reads the original and the SandPiper-generated
-               Verilog and writes EQY match lines (validated, nothing else)
+  2. compile   SandPiper + Yosys elaboration and lint; errors (mapped back to
+               TL-Verilog lines) go back to the same conversion conversation,
+               up to --max-fix retries
+  3. match     one LLM call writes EQY match lines (validated; lines naming
+               a top-level port are dropped, EQY matches ports by name)
   4. eqy       EQY: original vs generated; verdict from exit code + status
-               files. On failure: debug agent (v1 stub), then a written
-               handoff to the step-by-step router.
+               files. On failure: the debug agent (up to --debug-rounds
+               rounds; it may edit converted.tlv only, the flow recompiles,
+               rematches and reruns EQY), then a written router handoff.
+  5. trust     on an EQY pass: mutation check (3 planted bugs must all FAIL)
+               and EQY for each --config parameter set.
 
 Usage:
   python3 simple_flow/simple_flow.py --verilog <file.v> --top <module> --out <run_dir>
       [--model sonnet] [--match-model <m>] [--max-fix 3] [--define NAME ...]
-      [--gen-sv <generated.sv>]   # skip steps 1-2, run 3-4 on a supplied gate
+      [--system-prompt PATH] [--param NAME=VALUE ...] [--config NAME:P=V[,P=V] ...]
+      [--debug-rounds 2] [--mutations 3|0] [--mutation-seed 1]
+      [--tlv <converted.tlv>]   # skip step 1, compile a supplied TL-Verilog file
+      [--gen-sv <generated.sv>] # skip steps 1-2, run 3-5 on a supplied gate
 """
 
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -26,7 +34,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from lib import debug_agent, eqy_check, handoff, llm, sandpiper  # noqa: E402
+from lib import debug_agent, eqy_check, handoff, llm, provenance, quality, sandpiper, trust  # noqa: E402
 
 TOOLS = os.environ.get("SIMPLE_FLOW_TOOLS", os.path.join(HERE, ".tools"))
 
@@ -56,6 +64,7 @@ class Run:
         self.out = out
         self.steps = []
         self.t0 = time.time()
+        self.info = {}
 
     def step(self, name, outcome, **info):
         rec = {"step": name, "outcome": outcome, **info}
@@ -71,8 +80,10 @@ class Run:
         summary = {
             "steps": self.steps,
             "final": final,
+            **self.info,
             "wall_s": round(time.time() - self.t0, 1),
             "llm_calls": len(calls),
+            "models_used": sorted({m for c in calls for m in (c.get("models") or [])}),
             "llm_cost_usd": round(sum(c.get("total_cost_usd") or 0 for c in calls), 4),
             "llm_output_tokens": sum(c.get("output_tokens") or 0 for c in calls),
             "llm_input_tokens": sum((c.get("input_tokens") or 0)
@@ -84,9 +95,35 @@ class Run:
         return summary
 
 
+def compile_one(run, tlv, gen, top, original, label):
+    t0 = time.time()
+    ok, log = sandpiper.compile_tlv(tlv, gen, top, os.path.join(run.out, "compile"),
+                                    reference_sv=original)
+    with open(os.path.splitext(gen)[0] + ".compile.log", "w") as f:
+        f.write(log)
+    run.step("compile", "pass" if ok else "fail", attempt=label, wall_s=round(time.time() - t0, 1))
+    return ok, log
+
+
 def convert_and_compile(args, run, original, system):
-    """Steps 1 and 2. Returns path to generated .sv, or None (run.final set)."""
+    """Steps 1 and 2. Returns (path to generated .sv or None, reason)."""
     session = None
+    if args.tlv:
+        tlv = os.path.join(run.out, "attempt_0.tlv")
+        shutil.copy(args.tlv, tlv)
+        run.step("convert", "skipped", detail=f"TL-Verilog supplied: {args.tlv}")
+        gen = os.path.join(run.out, "attempt_0.sv")
+        try:
+            ok, _ = compile_one(run, tlv, gen, args.top, original, 0)
+        except sandpiper.TermsNotAccepted as e:
+            run.step("compile", "blocked_tos", detail=str(e))
+            return None, "blocked_tos"
+        if not ok:
+            return None, "supplied_tlv_does_not_compile"
+        shutil.copy(tlv, os.path.join(run.out, "converted.tlv"))
+        shutil.copy(gen, os.path.join(run.out, "generated.sv"))
+        return os.path.join(run.out, "generated.sv"), "ok"
+
     text = prompt("convert.md", TOP=args.top, VERILOG=read(original),
                   TLV_REFERENCE=read(os.path.join(HERE, "prompts", "tlv_reference.md")))
     for attempt in range(0, args.max_fix + 1):
@@ -99,54 +136,148 @@ def convert_and_compile(args, run, original, system):
             run.step(label, "llm_error", detail=str(e))
             return None, "llm_error"
         session = session or rec.get("session_id")
+        with open(os.path.join(run.out, f"reply_{attempt}.txt"), "w") as f:
+            f.write(reply)
         tlv = os.path.join(run.out, f"attempt_{attempt}.tlv")
         with open(tlv, "w") as f:
-            f.write(llm.extract_block(reply, must_start="\\m5_TLV_version"))
+            f.write(llm.extract_tlv(reply))
         run.step(label, "tlv_written", file=os.path.basename(tlv),
                  cost_usd=rec.get("total_cost_usd"), out_tokens=rec.get("output_tokens"),
                  wall_s=rec.get("wall_s"))
 
         gen = os.path.join(run.out, f"attempt_{attempt}.sv")
-        t0 = time.time()
         try:
-            ok, log = sandpiper.compile_tlv(tlv, gen, args.top, os.path.join(run.out, "compile"))
+            ok, log = compile_one(run, tlv, gen, args.top, original, attempt)
         except sandpiper.TermsNotAccepted as e:
             run.step("compile", "blocked_tos", detail=str(e))
             return None, "blocked_tos"
-        with open(os.path.join(run.out, f"attempt_{attempt}.compile.log"), "w") as f:
-            f.write(log)
         if ok:
-            run.step("compile", "pass", attempt=attempt, wall_s=round(time.time() - t0, 1))
             shutil.copy(tlv, os.path.join(run.out, "converted.tlv"))
             shutil.copy(gen, os.path.join(run.out, "generated.sv"))
             return os.path.join(run.out, "generated.sv"), "ok"
-        run.step("compile", "fail", attempt=attempt, wall_s=round(time.time() - t0, 1))
+        located = sandpiper.locate_errors(log, gen, tlv) or "(no Yosys error on a generated line; see the log)"
+        with open(os.path.join(run.out, f"attempt_{attempt}.located.txt"), "w") as f:
+            f.write(located + "\n")
         text = prompt("fix.md", ATTEMPT=str(attempt + 1), MAX_ATTEMPTS=str(args.max_fix),
-                      LOG=log[-12000:])
+                      LOCATED=located, LOG=log[-12000:])
     return None, "compile_retries_exhausted"
 
 
-def match_step(args, run, original, generated, system):
+def match_step(args, run, original, generated, system, gold_names, tag=""):
     text = prompt("match.md", TOP=args.top, GOLD=read(original), GATE=read(generated))
     try:
         reply, rec = llm.call(text, system=system, model=args.match_model or args.model,
-                              run_dir=run.out, label="match",
+                              run_dir=run.out, label="match" + tag,
                               max_budget_usd=args.max_budget_usd)
     except llm.LLMError as e:
-        run.step("match", "llm_error", detail=str(e))
+        run.step("match" + tag, "llm_error", detail=str(e))
         return None
-    with open(os.path.join(run.out, "match_reply.txt"), "w") as f:
+    with open(os.path.join(run.out, f"match_reply{tag}.txt"), "w") as f:
         f.write(reply)
     accepted, rejected = eqy_check.filter_match_lines(llm.extract_block(reply))
-    with open(os.path.join(run.out, "match_lines.eqy"), "w") as f:
+    gate_ports, gate_nets = eqy_check.design_names(generated, args.top, args.define, args.params,
+                                                          args.eqy_recipe)
+    accepted, dropped = eqy_check.drop_port_lines(accepted, gold_names[0], gate_ports,
+                                                  gold_names[1], gate_nets)
+    with open(os.path.join(run.out, f"match_lines{tag}.eqy"), "w") as f:
         f.write("\n".join(accepted) + "\n")
     if rejected:
-        with open(os.path.join(run.out, "match_rejected.txt"), "w") as f:
+        with open(os.path.join(run.out, f"match_rejected{tag}.txt"), "w") as f:
             f.write("\n".join(rejected) + "\n")
-    run.step("match", "ok", accepted=len(accepted), rejected=len(rejected),
+    if dropped:
+        with open(os.path.join(run.out, f"match_dropped{tag}.txt"), "w") as f:
+            f.write("".join(f"{l}    # {why}\n" for l, why in dropped))
+    run.step("match" + tag, "ok", accepted=len(accepted), rejected=len(rejected),
+             dropped_lines=[l for l, _ in dropped],
              cost_usd=rec.get("total_cost_usd"), out_tokens=rec.get("output_tokens"),
              wall_s=rec.get("wall_s"))
     return accepted
+
+
+def run_eqy_step(args, run, original, generated, accepted, tag=""):
+    eqy_file = os.path.join(run.out, f"check{tag}.eqy")
+    eqy_check.write_eqy(eqy_file, original, generated, args.top, accepted,
+                        solver=eqy_check.default_solver(), defines=args.define, params=args.params,
+                        recipe=args.eqy_recipe)
+    workdir = os.path.join(run.out, f"eqy_out{tag}")
+    verdict = eqy_check.run_eqy(eqy_file, workdir, accepted)
+    verdict["workdir"] = workdir
+    run.step("eqy" + tag, "pass" if verdict["pass"] else "fail", **verdict)
+    run.info["eqy_partitions"] = verdict["partitions"]
+    return eqy_file, verdict
+
+
+def trust_step(args, run, original, generated, accepted):
+    """Returns (ok, why): ok if every trust gate that counts toward PASS held
+    (3/3 mutants caught, every --config proven)."""
+    ok, why = True, []
+    if args.mutations:
+        m = trust.mutation_check(run.out, original, generated, args.top, accepted,
+                                 defines=args.define, params=args.params, seed=args.mutation_seed,
+                                 recipe=args.eqy_recipe)
+        run.info["mutation"] = {"caught": m["caught"], "total": m["total"]}
+        run.step("mutation", f"{m['caught']}/{m['total']} caught",
+                 mutants=[{k: r.get(k) for k in ("kind", "line", "before", "after", "caught",
+                                                  "partitions", "partition_status_counts", "error")}
+                          for r in m["mutants"]])
+        if not m["caught"] == m["total"] == 3:
+            ok = False
+            why.append(f"mutation {m['caught']}/{m['total']}")
+    if args.config:
+        configs = [trust.parse_config(c) for c in args.config]
+        res = trust.config_check(run.out, original, generated, args.top, accepted, configs,
+                                 defines=args.define, recipe=args.eqy_recipe)
+        run.info["configs"] = {n: r["pass"] for n, r in res.items()}
+        run.step("configs", f"{sum(r['pass'] for r in res.values())}/{len(res)} pass",
+                 results={n: {k: r.get(k) for k in ("pass", "partitions", "reasons")}
+                          for n, r in res.items()})
+        bad = [n for n, r in res.items() if not r["pass"]]
+        if bad:
+            ok = False
+            why.append(f"configs failed: {bad}")
+    return ok, why
+
+
+def debug_loop(args, run, original, generated, eqy_file, verdict, accepted, conv_system):
+    """Up to --debug-rounds agent rounds. Returns (generated, accepted, verdict, rounds_used)."""
+    sys_text = read(os.path.join(HERE, "prompts", "debug_system.md"))
+    if conv_system != read(os.path.join(HERE, "prompts", "system.md")):
+        sys_text += "\n\n# TL-Verilog conversion rules (same as the conversion call)\n\n" + conv_system
+    req = debug_agent.DebugRequest(
+        top=args.top, original_sv=original, generated_sv=generated,
+        converted_tlv=os.path.join(run.out, "converted.tlv"), eqy_file=eqy_file,
+        eqy_workdir=verdict["workdir"], verdict=verdict,
+        match_lines=accepted)
+    for r in range(1, args.debug_rounds + 1):
+        compile_note = ("- `compile.log`: your previous edit did not compile; this is the log.\n"
+                        if req.compile_log else "")
+        text = prompt("debug.md", TOP=args.top, ROUND=str(r), MAX_ROUNDS=str(args.debug_rounds),
+                      COMPILE_NOTE=compile_note,
+                      REASONS="\n".join(f"- {x}" for x in verdict["reasons"]) or "- (compile failure)")
+        res = debug_agent.run(req, run.out, prompt_text=text, system=sys_text, model=args.model,
+                              round_no=r, max_budget_usd=args.max_budget_usd)
+        run.step(f"debug_{r}", res.action, detail=res.notes[:600], changed_files=res.changed_files)
+        if res.action != "tlv":
+            continue
+        gen = os.path.join(run.out, f"debug_{r}.sv")
+        ok, log = compile_one(run, res.tlv_path, gen, args.top, original, f"debug_{r}")
+        req.converted_tlv = res.tlv_path
+        if not ok:
+            req.compile_log = log[-12000:]
+            continue
+        req.compile_log = ""
+        tag = f"_debug_{r}"
+        acc = match_step(args, run, original, gen, run.system_default, run.gold_names, tag)
+        if acc is None:
+            continue
+        eqy_file, verdict = run_eqy_step(args, run, original, gen, acc, tag)
+        if verdict["pass"]:
+            shutil.copy(res.tlv_path, os.path.join(run.out, "converted.tlv"))
+            shutil.copy(gen, os.path.join(run.out, "generated.sv"))
+            return gen, acc, verdict, r
+        req.generated_sv, req.eqy_file, req.verdict, req.match_lines = gen, eqy_file, verdict, acc
+        req.eqy_workdir = verdict["workdir"]
+    return generated, accepted, verdict, args.debug_rounds
 
 
 def main():
@@ -159,16 +290,34 @@ def main():
     ap.add_argument("--max-fix", type=int, default=3, help="compile-fix retries after the first conversion")
     ap.add_argument("--max-budget-usd", type=float, default=3.0, help="per-call cap passed to claude -p")
     ap.add_argument("--define", action="append", default=[], help="Verilog define for both EQY sides")
+    ap.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                    help="module parameter for the main EQY run, both sides (chparam -set)")
+    ap.add_argument("--config", action="append", default=[], metavar="NAME:P=V[,P=V]",
+                    help="extra parameter configuration proven after a pass (trust check b)")
+    ap.add_argument("--system-prompt", default=None,
+                    help="system prompt file for the conversion and fix calls (default prompts/system.md)")
+    ap.add_argument("--debug-rounds", type=int, default=2, help="debug agent rounds on EQY failure (0 = off)")
+    ap.add_argument("--mutations", type=int, default=3, choices=(0, 3),
+                    help="mutation check on a pass: 3 planted bugs (0 = off)")
+    ap.add_argument("--mutation-seed", type=int, default=1)
+    ap.add_argument("--eqy-recipe", choices=sorted(eqy_check.RECIPES), default=eqy_check.DEFAULT_RECIPE,
+                    help="EQY [script] recipe: main = origin/main fev.eqy (default), prep = v1")
+    ap.add_argument("--tlv", help="supplied TL-Verilog: skip step 1")
     ap.add_argument("--gen-sv", help="supplied SandPiper-generated Verilog: skip steps 1-2")
     ap.add_argument("--serv-dir", default="<path/to/serv>", help="for the router handoff text")
     args = ap.parse_args()
+    args.params = trust.parse_params(",".join(args.param))
 
     tool_path()
     os.makedirs(args.out, exist_ok=True)
     run = Run(os.path.abspath(args.out))
     original = os.path.join(run.out, "original.sv")
     shutil.copy(args.verilog, original)
-    system = read(os.path.join(HERE, "prompts", "system.md"))
+    run.system_default = read(os.path.join(HERE, "prompts", "system.md"))
+    conv_system = read(args.system_prompt) if args.system_prompt else run.system_default
+    run.info["eqy_recipe"] = args.eqy_recipe
+    run.info["system_prompt"] = os.path.abspath(args.system_prompt) if args.system_prompt else "default"
+    run.info["provenance"] = provenance.collect(llm.CLAUDE_CMD, args.system_prompt)
 
     for exe in ("yosys", "eqy"):
         if not shutil.which(exe):
@@ -179,6 +328,13 @@ def main():
         run.step("preflight", "fail", detail="claude CLI not on PATH")
         run.save(final="preflight_fail")
         return 2
+    try:
+        run.gold_names = eqy_check.design_names(original, args.top, args.define, args.params,
+                                                args.eqy_recipe)
+    except RuntimeError as e:
+        run.step("preflight", "fail", detail=f"--top {args.top} not readable in {args.verilog}: {e}")
+        run.save(final="preflight_fail")
+        return 2
 
     if args.gen_sv:
         generated = os.path.join(run.out, "generated.sv")
@@ -186,7 +342,7 @@ def main():
         run.step("convert", "skipped", detail=f"gate supplied: {args.gen_sv}")
         run.step("compile", "skipped")
     else:
-        generated, why = convert_and_compile(args, run, original, system)
+        generated, why = convert_and_compile(args, run, original, conv_system)
         if generated is None:
             if why == "blocked_tos":
                 print("\nSTOPPED: accept the SandPiper Terms of Service yourself, then rerun:\n  "
@@ -196,26 +352,39 @@ def main():
             run.save(final=why)
             return 1
 
-    accepted = match_step(args, run, original, generated, system)
+    accepted = match_step(args, run, original, generated, run.system_default, run.gold_names)
     if accepted is None:
         run.save(final="match_llm_error")
         return 1
 
-    eqy_file = os.path.join(run.out, "check.eqy")
-    eqy_check.write_eqy(eqy_file, original, generated, args.top, accepted,
-                        solver=eqy_check.default_solver(), defines=args.define)
-    verdict = eqy_check.run_eqy(eqy_file, os.path.join(run.out, "eqy_out"), accepted)
-    run.step("eqy", "pass" if verdict["pass"] else "fail", **verdict)
+    eqy_file, verdict = run_eqy_step(args, run, original, generated, accepted)
+    rounds = 0
+    if not verdict["pass"] and args.debug_rounds > 0 and not args.gen_sv:
+        generated, accepted, verdict, rounds = debug_loop(args, run, original, generated, eqy_file,
+                                                          verdict, accepted, conv_system)
+    run.info["debug_rounds_used"] = rounds
+    tlv_final = os.path.join(run.out, "converted.tlv")
+    if os.path.exists(tlv_final):
+        run.info["quality"] = quality.measure(read(tlv_final))
+    clog = sorted(glob.glob(os.path.join(run.out, "*.compile.log")))
+    if clog:
+        run.info["provenance"]["sandpiper_saas"] = provenance.sandpiper_versions(read(clog[0]))
     if verdict["pass"]:
-        run.save(final="pass")
-        return 0
+        trusted, why = trust_step(args, run, original, generated, accepted)
+        passthrough = run.info.get("quality", {}).get("passthrough", False)
+        if passthrough:
+            why.append("PASS-THROUGH: fewer TL-Verilog logic statements than Verilog ones")
+        run.info["not_pass_because"] = why
+        suffix = "_after_debug" if rounds else ""
+        if trusted and not passthrough:
+            final = "pass" + suffix
+        elif passthrough:
+            final = "eqy_pass_passthrough" + suffix
+        else:
+            final = "eqy_pass_trust_failed" + suffix
+        run.save(final=final)
+        return 0 if final.startswith("pass") else 1
 
-    dres = debug_agent.run(debug_agent.DebugRequest(
-        top=args.top, original_sv=original, generated_sv=generated,
-        converted_tlv=os.path.join(run.out, "converted.tlv"), eqy_file=eqy_file,
-        eqy_workdir=os.path.join(run.out, "eqy_out"), verdict=verdict,
-        match_lines=accepted), run.out)
-    run.step("debug_agent", dres.action, detail=dres.notes)
     path = handoff.write(run.out, args.top, args.verilog, "; ".join(verdict["reasons"]), args.serv_dir)
     run.step("router_handoff", "written", detail=path)
     run.save(final="eqy_fail_handed_off")

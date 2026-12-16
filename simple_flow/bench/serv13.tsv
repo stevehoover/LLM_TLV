@@ -1,0 +1,14 @@
+# module	top	configs proven by the old incremental flow (fev_full_<NAME>.eqy chparam lines), space separated NAME:P=V[,P=V]
+serv_aligner	serv_aligner	
+serv_alu	serv_alu	W_4:W=4
+serv_bufreg	serv_bufreg	MDU_1_W_1:MDU=1 MDU_1_W_4:MDU=1,W=4 W_4:W=4
+serv_bufreg2	serv_bufreg2	W_4:W=4
+serv_compdec	serv_compdec	
+serv_csr	serv_csr	RESET_NONE:RESET_STRATEGY="NONE" W_4:W=4
+serv_ctrl	serv_ctrl	RESET_NONE:RESET_STRATEGY="NONE" W_4:W=4 WITH_CSR_0:WITH_CSR=0
+serv_decoder	serv_decode	PRE_REGISTER_1_MDU_1:PRE_REGISTER=1,MDU=1
+serv_immdec	serv_immdec	W_1_SHARED_0:W=1,SHARED_RFADDR_IMM_REGS=0 W_4:W=4
+serv_mem_if	serv_mem_if	W_4:W=4 WITH_CSR_0:WITH_CSR=0
+serv_rf_if	serv_rf_if	W_4:W=4 WITH_CSR_0_W_4:WITH_CSR=0,W=4 WITH_CSR_0:WITH_CSR=0
+serv_rf_ram_if	serv_rf_ram_if	CSR_8:csr_regs=8 WIDTH_2:width=2 WIDTH_32:width=32
+serv_state	serv_state	W_4_WITH_CSR_0:W=4,WITH_CSR=0 W_4:W=4 WITH_CSR_0:WITH_CSR=0

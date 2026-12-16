@@ -9,8 +9,10 @@ the user must run. stdin is /dev/null, so the prompt can never be answered by
 accident either.
 """
 
+import difflib
 import glob
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -46,9 +48,9 @@ def check_tos():
             f"interactively: {tos_accept_command()}")
 
 
-def compile_tlv(tlv_path, out_sv, top, workdir, timeout=180):
+def compile_tlv(tlv_path, out_sv, top, workdir, timeout=180, reference_sv=None):
     """Return (ok, log_text). ok means SandPiper exited 0, wrote out_sv, and
-    Yosys elaborated it with `top` as the top module."""
+    Yosys elaborated it with `top` as the top module (see elaborate())."""
     check_tos()
     exe = find_sandpiper()
     if not exe:
@@ -67,16 +69,131 @@ def compile_tlv(tlv_path, out_sv, top, workdir, timeout=180):
     if p.returncode != 0 or not os.path.exists(out_sv) or os.path.getsize(out_sv) == 0:
         return False, log
 
-    ok, ylog = elaborate(out_sv, top, workdir)
+    ok, ylog = elaborate(out_sv, top, workdir, reference_sv=reference_sv)
     return ok, log + "\n--- yosys elaboration of the generated Verilog ---\n" + ylog
 
 
-def elaborate(sv_path, top, workdir, defines=()):
-    yosys = shutil.which("yosys")
-    if not yosys:
-        return False, "yosys not found on PATH"
+# Yosys warnings on the generated Verilog that are always conversion bugs:
+# an identifier used without a declaration (e.g. SandPiper's implicit `clk`
+# when the original clock port has another name) and a wire read with no
+# driver. Undriven wires that the original Verilog also has are ignored.
+_IMPLICIT = re.compile(r"Identifier `\\?([^']+)' is implicitly declared")
+_UNDRIVEN = re.compile(r"Wire \S+?\.\\?(\S+) is used but has no driver")
+
+
+def _yosys_check(sv_path, top, workdir, defines=()):
     dflags = " ".join(f"-D{d}" for d in defines)
-    script = f"read_verilog -sv -formal {dflags} {os.path.abspath(sv_path)}; hierarchy -top {top} -check; proc"
-    p = subprocess.run([yosys, "-q", "-p", script], capture_output=True, text=True,
-                       cwd=workdir, stdin=subprocess.DEVNULL, timeout=120)
-    return p.returncode == 0, f"[yosys exit {p.returncode}]\n{p.stdout}\n{p.stderr}"
+    script = (f"read_verilog -sv -formal {dflags} {os.path.abspath(sv_path)}; "
+              f"hierarchy -top {top} -check; proc; check")
+    return subprocess.run([shutil.which("yosys"), "-q", "-p", script], capture_output=True,
+                          text=True, cwd=workdir, stdin=subprocess.DEVNULL, timeout=120)
+
+
+def elaborate(sv_path, top, workdir, defines=(), reference_sv=None):
+    """Yosys must read and elaborate sv_path with no implicitly declared
+    identifiers and no undriven wires that reference_sv (the original) lacks."""
+    if not shutil.which("yosys"):
+        return False, "yosys not found on PATH"
+    p = _yosys_check(sv_path, top, workdir, defines)
+    text = f"[yosys exit {p.returncode}]\n{p.stdout}\n{p.stderr}"
+    if p.returncode != 0:
+        return False, text
+    out = p.stdout + p.stderr
+    problems = []
+    for n in sorted(set(_IMPLICIT.findall(out))):
+        msg = f"lint: identifier `{n}` is used but never declared in the generated Verilog"
+        if n == "clk":
+            msg += (" (SandPiper clocks every `<<1` register with a signal named `clk`; if the"
+                    " clock port has another name, declare `wire clk = <clock port>;` in the"
+                    " \\SV region after the module header)")
+        problems.append(msg)
+    undriven = set(_UNDRIVEN.findall(out))
+    if undriven and reference_sv:
+        r = _yosys_check(reference_sv, top, workdir, defines)
+        undriven -= set(_UNDRIVEN.findall(r.stdout + r.stderr))
+    problems += [f"lint: wire `{n}` is read but has no driver in the generated Verilog"
+                 for n in sorted(undriven)]
+    if problems:
+        return False, text + "\n" + "\n".join(problems) + "\n"
+    return True, text
+
+
+_YOSYS_ERR = re.compile(r"^(\S+?\.s?v):(\d+): ERROR: (.*)$", re.M)
+_YOSYS_WARN_LINE = re.compile(r"^(\S+?\.s?v):(\d+): Warning: (.*)$", re.M)
+
+
+def _norm(s):
+    return " ".join(s.replace("*", " * ").split())
+
+
+def _best_tlv_line(gen_line, tlv_lines):
+    """1-based TLV line most similar to a generated Verilog line, or None.
+    SandPiper rewrites `$sig` to DEFAULT_sig_a0 and drops `*` from `*sig`,
+    so compare with those rewrites undone on the generated side."""
+    g = re.sub(r"\b[A-Z0-9_]+?_([A-Za-z0-9_]+?)_(?:a|n)\d+\b", r"$\1", gen_line)
+    g = re.sub(r"^\s*assign\s+", "", g)
+    g = " ".join(g.split())
+    if len(g) < 4:
+        return None, 0.0
+    best, score = None, 0.0
+    for i, t in enumerate(tlv_lines, 1):
+        tt = " ".join(t.replace("<<1", "").split())
+        if not tt:
+            continue
+        r = difflib.SequenceMatcher(None, g, tt).ratio()
+        if r > score:
+            best, score = i, r
+    return (best, score) if score >= 0.5 else (None, score)
+
+
+def _star_hint(tlv_line, gen_line):
+    """`2*W` in TLV is read as a Verilog-signal reference `*W` and comes out
+    as `2W`. Detect a `*` followed by an identifier in the TLV line whose
+    generated counterpart lost the `*`."""
+    hits = []
+    for m in re.finditer(r"([0-9A-Za-z_)\]])\*([A-Za-z_]\w*)", tlv_line):
+        if (m.group(1) + m.group(2)) in gen_line.replace(" ", ""):
+            hits.append(m.group(0))
+    if not hits:
+        return ""
+    return ("Cause: in TL-Verilog, `*name` is a reference to a Verilog signal, so SandPiper "
+            f"strips the `*` in {', '.join('`' + h + '`' for h in hits)} and emits "
+            f"{', '.join('`' + h.replace('*', '') + '`' for h in hits)}. Write multiplication "
+            "with spaces around the operator (`2 * W`), here and everywhere else in the file.")
+
+
+def locate_errors(log, gen_sv, tlv_path, max_errors=6):
+    """For each Yosys error/lint line about the generated Verilog, show the
+    offending generated line and the TL-Verilog line it most likely came
+    from, so the fix request can point at TLV source. Returns '' if none."""
+    try:
+        gen = open(gen_sv).read().splitlines()
+        tlv = open(tlv_path).read().splitlines()
+    except OSError:
+        return ""
+    gen_base = os.path.basename(gen_sv)
+    out = []
+    seen = set()
+    items = [(int(n), msg, "ERROR") for f, n, msg in _YOSYS_ERR.findall(log)
+             if os.path.basename(f) == gen_base]
+    items += [(int(n), msg, "lint") for f, n, msg in _YOSYS_WARN_LINE.findall(log)
+              if os.path.basename(f) == gen_base and "implicitly declared" in msg]
+    for n, msg, kind in items:
+        if n in seen or not (1 <= n <= len(gen)):
+            continue
+        seen.add(n)
+        gl = gen[n - 1]
+        tn, score = _best_tlv_line(gl, tlv)
+        block = [f"Yosys {kind} at generated Verilog line {n}: {msg}",
+                 f"  generated line {n}: {gl.strip()}"]
+        if tn:
+            block.append(f"  most likely TL-Verilog source, line {tn} of your file: {tlv[tn - 1].strip()}")
+            hint = _star_hint(tlv[tn - 1], gl)
+            if hint:
+                block.append("  " + hint)
+        else:
+            block.append("  (no similar TL-Verilog line found; this line was generated by SandPiper)")
+        out.append("\n".join(block))
+        if len(out) >= max_errors:
+            break
+    return "\n\n".join(out)

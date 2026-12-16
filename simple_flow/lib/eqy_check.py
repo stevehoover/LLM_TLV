@@ -14,6 +14,7 @@ Two safety rules (agreed Dec 15 2026):
    is a vacuous proof and counts as a failure.
 """
 
+import fnmatch
 import glob
 import os
 import re
@@ -22,7 +23,16 @@ import subprocess
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEMPLATE = os.path.join(HERE, "templates", "check.eqy")
+# EQY recipes. "main" is the [script] of the router's fev/fev.eqy on
+# origin/main (Steve's recipe) and is the default; "prep" is the v1
+# simple-flow script, kept to compare verdicts.
+RECIPES = {"main": os.path.join(HERE, "templates", "check_main.eqy"),
+           "prep": os.path.join(HERE, "templates", "check_prep.eqy")}
+# The same elaboration as each recipe's [script], minus setundef, used to
+# list the nets EQY will see (for the match-line filter).
+RECIPE_ELAB = {"main": "hierarchy -top {top} -check; flatten; proc -ifx; clean",
+               "prep": "prep -top {top} -flatten"}
+DEFAULT_RECIPE = "main"
 
 # A net name or EQY pattern: identifiers, hierarchy dots, bit/array
 # brackets, '*' wildcards, EQY backreferences like \2, and escaped-identifier
@@ -33,6 +43,8 @@ MATCH_LINE = re.compile(
     rf"|(?:gold-nomatch|gate-nomatch)\s+{_NAME})$")
 
 STATUS_FILES = ("PASS", "FAIL", "UNKNOWN", "ERROR", "TIMEOUT")
+# chparam values: integers, sized literals, or a double-quoted word.
+PARAM_VALUE = re.compile(r"-?[0-9]+|[0-9]*'[sS]?[bBdDhHoO][0-9a-fA-F_xXzZ]+|\"[A-Za-z0-9_]*\"")
 
 
 def filter_match_lines(text):
@@ -49,17 +61,109 @@ def filter_match_lines(text):
     return accepted, rejected
 
 
-def write_eqy(path, gold_sv, gate_sv, top, match_lines, solver="z3", defines=()):
-    with open(TEMPLATE) as f:
+def top_ports(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE):
+    """Port names of `top` in sv_path. Returns a set, or raises RuntimeError
+    if Yosys cannot read the file."""
+    return design_names(sv_path, top, defines, params, recipe)[0]
+
+
+def design_names(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE):
+    """(ports, nets) of `top` after the recipe's elaboration, as EQY sees
+    them, read with Yosys write_json. Yosys-internal names are left out."""
+    import json
+    import tempfile
+    dflags = " ".join(f"-D{d}" for d in defines)
+    chp = "".join(f"chparam -set {n} {v} {top}; " for n, v in params)
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "ports.json")
+        script = (f"read_verilog -sv -formal {dflags} {os.path.abspath(sv_path)}; {chp}"
+                  f"{RECIPE_ELAB[recipe].format(top=top)}; write_json {out}")
+        p = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=120)
+        if p.returncode != 0 or not os.path.exists(out):
+            raise RuntimeError(f"yosys could not list ports of {top} in {sv_path}:\n{p.stderr[-2000:]}")
+        with open(out) as f:
+            data = json.load(f)
+    mods = data.get("modules", {})
+    mod = mods.get(top) or next((m for k, m in mods.items() if k.endswith(top)), None)
+    if mod is None:
+        raise RuntimeError(f"module {top} not in yosys JSON for {sv_path}")
+    nets = {n for n in mod.get("netnames", {}) if not n.startswith("$")}
+    return set(mod.get("ports", {}).keys()), nets
+
+
+def _base(name):
+    """Net name without a bit/range select and without a leading escape."""
+    return name.lstrip("\\").split("[", 1)[0]
+
+
+def _hits_port(name, ports):
+    base = _base(name)
+    if "*" in base:
+        return any(fnmatch.fnmatchcase(p, base) for p in ports)
+    return base in ports
+
+
+def drop_port_lines(lines, gold_ports, gate_ports, gold_nets=None, gate_nets=None):
+    """EQY already pairs top-level ports by name. A match line that names a
+    port on either side conflicts with that pairing (EQY partition error
+    'conflicting matches for gold bit'), and a nomatch line on a port would
+    take an interface signal out of the comparison. Drop both kinds.
+
+    With gold_nets/gate_nets: EQY also pairs any internal net whose name
+    exists on both sides. A match line that pairs gold net X with a gate net
+    other than X, while the gate also has a net X (or the reverse), conflicts
+    the same way; drop it and leave EQY's own by-name pairing, which EQY
+    then has to prove like any other.
+    Returns (kept, dropped) where dropped is a list of (line, reason)."""
+    kept, dropped = [], []
+    for line in lines:
+        words = line.split()
+        kind, names = words[0], words[1:]
+        if kind == "gold-match":
+            sides = [(names[0], gold_ports, "gold")] + ([(names[1], gate_ports, "gate")] if len(names) > 1 else [])
+        elif kind == "gate-match":
+            sides = [(names[0], gate_ports, "gate")] + ([(names[1], gold_ports, "gold")] if len(names) > 1 else [])
+        elif kind == "gold-nomatch":
+            sides = [(names[0], gold_ports, "gold")]
+        else:
+            sides = [(names[0], gate_ports, "gate")]
+        hit = [f"{side} name {n} is a top-level port" for n, ports, side in sides if _hits_port(n, ports)]
+        if not hit and kind in ("gold-match", "gate-match") and len(names) == 2 \
+                and gold_nets is not None and gate_nets is not None:
+            g, t = (names if kind == "gold-match" else names[::-1])
+            gb, tb = _base(g), _base(t)
+            if "*" not in gb + tb and "\\" not in gb + tb and gb != tb:
+                if gb in gate_nets:
+                    hit.append(f"gate also has a net named {gb}; EQY pairs it with gold {gb} by name")
+                if tb in gold_nets:
+                    hit.append(f"gold also has a net named {tb}; EQY pairs it with gate {tb} by name")
+        if hit:
+            dropped.append((line, "; ".join(hit)))
+        else:
+            kept.append(line)
+    return kept, dropped
+
+
+def write_eqy(path, gold_sv, gate_sv, top, match_lines, solver="z3", defines=(), params=(),
+              recipe=DEFAULT_RECIPE):
+    """params: (name, value) pairs applied with `chparam -set` to both sides
+    before prep. value is written verbatim (quote strings: '"NONE"')."""
+    with open(RECIPES[recipe]) as f:
         tpl = f.read()
     dflags = "".join(f" -D{d}" for d in defines)
     for line in match_lines:  # belt and braces: never write an unchecked line
         if not MATCH_LINE.match(line):
             raise ValueError(f"refusing unchecked match line: {line!r}")
+    for n, v in params:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) or not PARAM_VALUE.fullmatch(v):
+            raise ValueError(f"refusing parameter {n}={v!r}")
+    chp = "".join(f"chparam -set {n} {v} {top}\n" for n, v in params)
     text = (tpl.replace("@GOLD@", os.path.abspath(gold_sv))
                .replace("@GATE@", os.path.abspath(gate_sv))
                .replace("@TOP@", top)
                .replace("@DEFINES@", dflags)
+               .replace("@PARAMS@\n", chp)
                .replace("@SOLVER@", solver)
                .replace("@MATCH_LINES@", "\n".join(match_lines)))
     with open(path, "w") as f:
@@ -124,8 +228,18 @@ def read_verdict(workdir, rc, match_lines=()):
     if unresolved["lines"] and len(unresolved["unresolved"]) == len(unresolved["lines"]):
         reasons.append("no match line resolved to a net (match list constrained nothing)")
 
+    counts = {}
+    for p in set(partitions) | set(part_status):
+        st = part_status.get(p) or ["NONE"]
+        best = "PASS" if "PASS" in st else ("FAIL" if "FAIL" in st else st[0] or "NONE")
+        counts[best] = counts.get(best, 0) + 1
+
     return {"pass": not reasons, "exit_code": rc, "status_files": present,
             "partitions": len(partitions), "failing_partitions": failing,
+            "partition_status_counts": counts,
+            # A counterexample was found (a strategy reported FAIL), as opposed
+            # to an EQY/SBY error. Used by the mutation check.
+            "counterexample": counts.get("FAIL", 0) > 0,
             "match_lines_total": len(unresolved["lines"]),
             "match_lines_unresolved": unresolved["unresolved"], "reasons": reasons}
 

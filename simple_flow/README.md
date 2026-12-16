@@ -1,4 +1,4 @@
-# Simple flow: whole-module Verilog to TL-Verilog (v1)
+# Simple flow: whole-module Verilog to TL-Verilog (v2)
 
 A separate, minimal conversion flow, agreed with Steve Hoover on Dec 15 2026.
 It does not touch the step-by-step router in
@@ -7,18 +7,61 @@ It does not touch the step-by-step router in
 ## Steps
 
 1. **Convert.** One LLM call converts the whole Verilog module to TL-Verilog
-   (`prompts/convert.md`, with `prompts/tlv_reference.md` inlined).
+   (`prompts/convert.md`, with `prompts/tlv_reference.md` inlined). The
+   system prompt is `prompts/system.md`, or the file given with
+   `--system-prompt PATH`. The reply may use a ```tlv fence or
+   `===FILE: <name>.tlv===` ... `===END===` blocks.
 2. **Compile.** SandPiper-SaaS compiles it, then Yosys elaborates the
-   generated Verilog. On failure the log goes back to the same conversion
+   generated Verilog and lints it (an identifier used without a declaration,
+   or a wire read with no driver that the original does not also have, is a
+   compile failure). On failure the log goes back to the same conversion
    conversation (`claude -p --resume <session>`, `prompts/fix.md`), at most
-   `--max-fix` times (default 3).
+   `--max-fix` times (default 3). Each Yosys error on a generated line is
+   shown with that line and the TL-Verilog line it most likely came from
+   (`sandpiper.locate_errors`), with a hint for known SandPiper rewrites
+   (`2*W` in TLV is read as the signal reference `*W` and comes out as `2W`).
 3. **Match.** One LLM call reads the original Verilog and the
    SandPiper-generated Verilog and writes EQY match lines in Verilog space
    (`prompts/match.md`).
-4. **EQY.** Original Verilog (gold) vs generated Verilog (gate). On failure:
-   the debug agent (`lib/debug_agent.py`, a v1 stub with the interface
-   wired), then a handoff to the router (`lib/handoff.py` writes
-   `handoff.md` with the commands; it does not start the router).
+4. **EQY.** Original Verilog (gold) vs generated Verilog (gate), SBY in prove
+   mode (k-induction). The `[script]` recipe is `main` by default
+   (`templates/check_main.eqy`): the uncommented `[script]` lines of the
+   router's `fev/fev.eqy` on origin/main, `hierarchy -top X -check; flatten;
+   proc -ifx; clean; setundef -anyseq`. `--eqy-recipe prep` selects the v1
+   script (`prep -top X -flatten; setundef -anyseq`), kept only to compare
+   verdicts. On failure: the debug agent (below), then a handoff to the
+   router (`lib/handoff.py` writes `handoff.md`; it does not start it).
+5. **Trust checks** on an EQY pass (`lib/trust.py`): the mutation check and
+   the parameter configurations (below), plus the quality gate
+   (`lib/quality.py`).
+
+`summary.json` "final": `pass` only when EQY passed, all 3 mutants were
+caught, every `--config` passed and the output is not PASS-THROUGH;
+`eqy_pass_trust_failed` (reasons in `not_pass_because`) or
+`eqy_pass_passthrough` otherwise; `_after_debug` is appended when the debug
+agent's edit is what passed.
+
+## Quality gate
+
+EQY proves behavior, not that the logic became TL-Verilog. `lib/quality.py`
+counts, on the final `.tlv`: pipesignal assignments in `\TLV` code, the
+same minus pure connections (`logic_pipesignals`; registers count as
+logic), lines inside `\SV_plus` and `always` blocks, `assign` statements,
+and `verilog_statements` (`assign`s plus `<=` assignments in `\SV_plus` and
+`always` blocks). PASS-THROUGH when `logic_pipesignals <
+verilog_statements` or `logic_pipesignals == 0`: that output is not a real
+conversion and never counts as PASS.
+
+## Reproducibility
+
+Each `calls.jsonl` line records the model id `claude -p` used (`models`,
+from its `modelUsage`), a sha256 of the prompt and of the system prompt.
+`summary.json` has `models_used` and `provenance`: `claude --version`,
+`yosys -V`, the sandpiper-saas client version (pip dist-info) and server
+version (from the compile log), sha256 of every file in `prompts/` and
+`templates/` and of the `--system-prompt` file, and for EQY the sha256 of
+the installed `eqy` and `eqy_job.py` (the local build prints no version and
+its source checkout was not kept, so the EQY commit is unknown).
 
 ## Safety rules
 
@@ -26,34 +69,85 @@ It does not touch the step-by-step router in
   are taken from the mapping call. Each line is checked against a strict
   pattern; anything else is rejected and saved to `match_rejected.txt`.
   Every other `.eqy` section comes from `templates/check.eqy`.
+- A match line that names a top-level port on either side (read from Yosys)
+  is dropped and logged in `match_dropped_ports.txt`: EQY already matches
+  ports by name, a second match makes the partition step fail ("conflicting
+  matches for gold bit"), and a nomatch on a port would drop an interface
+  signal from the comparison.
 - Pass is decided from EQY's exit code and the status files it writes
   (`PASS`/`FAIL`/`UNKNOWN`/`ERROR`/`TIMEOUT` and
   `strategies/<partition>/<strategy>/status`), never from printed output.
   Zero partitions (empty `partition.list`) is a vacuous proof and fails. A
   match list where no line resolved to a net (read from `matched.ids`)
   also fails.
+- The debug agent may change `converted.tlv` only (see below); the flow
+  recompiles, rematches and reruns EQY itself. The agent never decides pass.
 - SandPiper-SaaS Terms of Service: the flow never accepts them. If
   `~/.makerchip_accepted` is missing it stops at step 2 and prints the
   command to run yourself.
 
-`python3 simple_flow/tests/test_eqy_check.py` checks both rules.
+## Debug agent (v2)
+
+On an EQY failure, up to `--debug-rounds` rounds (default 2, 0 = off). Each
+round builds `debug_round_<N>/` inside the run dir with copies of the
+original Verilog, `converted.tlv`, the generated Verilog, `check.eqy`, the
+match lines, the verdict and the failing partitions' SBY logs, then runs
+`claude -p` there with tools `Read,Edit,Glob,Grep`, permission mode
+`dontAsk` and the allow rules `Read Glob Grep Edit(./converted.tlv)`, so an
+edit of any other file is denied. After the call the flow hashes every file
+in the sandbox; if anything other than `converted.tlv` was created, changed
+or deleted, the round is discarded. A kept edit is compiled (a compile
+failure goes to the next round as `compile.log`), matched by a fresh match
+call and checked by EQY (`eqy_out_debug_<N>/`).
+
+## Trust checks
+
+- **Mutation check** (`lib/mutate.py`): one constant flip, one operator swap
+  and one inverted condition are planted in the generated Verilog (logic
+  after SandPiper's "Generated Code Ends" marker: right-hand sides of
+  assignments, multi-line ones included, and `if` conditions; never inside
+  `[...]` or comments), sites chosen by a seeded RNG (`--mutation-seed`)
+  without looking at EQY results. A site is used only if Yosys elaborates
+  the mutant and its elaborated netlist differs from the unmutated one, so
+  a mutation in dead code (an inactive generate branch) is skipped rather
+  than reported as an escape. Each mutant is run through the same EQY setup;
+  it is caught only if a partition reports FAIL (a counterexample). Results
+  in `mutation/mutation.json`.
+- **Configurations**: each `--config NAME:P=V[,P=V]` reruns EQY with
+  `chparam -set` on both sides, same gate file, results in
+  `configs/configs.json`. `--param NAME=VALUE` sets parameters for the main
+  run as well.
+- `trust_check.py --run-dir <dir> --top <m> [--config ...]` reruns EQY and
+  both checks on an existing run dir without LLM calls.
+
+`python3 simple_flow/tests/test_eqy_check.py` and
+`python3 simple_flow/tests/test_flow_parts.py` check the rules above (the
+second needs yosys; neither calls an LLM).
 
 ## Usage
 
 ```
 python3 simple_flow/simple_flow.py \
   --verilog /path/to/serv/rtl/serv_aligner.v --top serv_aligner \
-  --out /path/to/run_dir [--model sonnet] [--max-fix 3] [--define RISCV_FORMAL]
+  --out /path/to/run_dir [--model sonnet] [--max-fix 3] [--define RISCV_FORMAL] \
+  [--system-prompt PATH] [--config W_4:W=4] [--debug-rounds 2] [--mutations 3|0]
 ```
 
-`--gen-sv <file.sv>` skips steps 1 and 2 and runs steps 3 and 4 against a
-supplied SandPiper output (useful to test the match and EQY half alone).
+`--tlv <file.tlv>` skips step 1 and compiles a supplied TL-Verilog file.
+`--gen-sv <file.sv>` skips steps 1 and 2 and runs steps 3 to 5 against a
+supplied SandPiper output.
+
+Benchmark: `bench/serv13.tsv` lists the 13 serv modules, their top names and
+the parameter configurations the old incremental flow proved;
+`bench/run_bench.py --out <dir> [--modules ...] [-- <flow args>]` runs them
+in parallel and writes `SUMMARY.tsv`.
 
 Run dir contents: `attempt_N.tlv`, `attempt_N.sv`, `attempt_N.compile.log`,
-`converted.tlv`, `generated.sv`, `match_reply.txt`, `match_lines.eqy`,
-`check.eqy`, `eqy_out/`, `eqy_out.log`, `calls.jsonl` (one line per LLM call
-with tokens, cost and time), `summary.json`, and on failure
-`debug_request.json` and `handoff.md`.
+`attempt_N.located.txt`, `reply_N.txt`, `converted.tlv`, `generated.sv`,
+`match_reply.txt`, `match_lines.eqy`, `check.eqy`, `eqy_out/`, `eqy_out.log`,
+`calls.jsonl` (one line per LLM call with tokens, cost and time),
+`summary.json`, `mutation/`, `configs/`, and on failure `debug_round_N/`,
+`debug_N.tlv`, `debug_reply_N.txt` and `handoff.md`.
 
 ## LLM calls
 
@@ -65,9 +159,11 @@ claude -p --tools "" --output-format json --model <m> --system-prompt <s> \
   [--resume <session> | --no-session-persistence] [--max-budget-usd <x>]
 ```
 
-`--tools ""` disables all tools. `--setting-sources ""` keeps user and
-project settings, hooks and CLAUDE.md files out of the call (a trivial
-prompt costs about 600 context tokens instead of about 6,800).
+`--tools ""` disables all tools (the debug agent is the one exception, see
+above). `--setting-sources ""` keeps user and project settings, hooks and
+CLAUDE.md files out of the call (a trivial prompt costs about 600 context
+tokens instead of about 6,800). Cost figures are the `total_cost_usd` that
+`claude -p` reports (list price), not a bill.
 
 ## Toolchain
 
