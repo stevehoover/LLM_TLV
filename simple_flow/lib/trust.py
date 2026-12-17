@@ -16,7 +16,8 @@ from . import eqy_check, mutate, sandpiper
 
 
 def mutation_check(run_dir, original, generated, top, match_lines, defines=(), params=(),
-                   seed=1, solver=None, recipe=eqy_check.DEFAULT_RECIPE, subdir="mutation"):
+                   seed=1, solver=None, recipe=eqy_check.DEFAULT_RECIPE, subdir="mutation",
+                   renames=()):
     solver = solver or eqy_check.default_solver()
     mdir = os.path.join(run_dir, subdir)
     work = os.path.join(mdir, "work")
@@ -37,7 +38,8 @@ def mutation_check(run_dir, original, generated, top, match_lines, defines=(), p
             continue
         eqy_file = os.path.join(mdir, f"check_{m['kind']}.eqy")
         eqy_check.write_eqy(eqy_file, original, m["path"], top, match_lines,
-                            solver=solver, defines=defines, params=params, recipe=recipe)
+                            solver=solver, defines=defines, params=params, recipe=recipe,
+                            renames=renames)
         v = eqy_check.run_eqy(eqy_file, os.path.join(mdir, f"eqy_{m['kind']}"), match_lines)
         m.update({"eqy_pass": v["pass"], "partitions": v["partitions"],
                   "partition_status_counts": v["partition_status_counts"],
@@ -88,32 +90,65 @@ def parse_params(spec):
 
 def parse_config(spec):
     """'W_4:W=4' or 'RESET_NONE:RESET_STRATEGY="NONE"' -> (name, params).
-    'DEFAULT:' (nothing after the colon) is the default parameter values."""
+    'DEFAULT:' (nothing after the colon) is the default parameter values.
+    A trailing '@M5NAME' (see parse_config_m5) is not accepted here."""
     name, sep, rest = spec.partition(":")
     if not name or not sep:
         raise ValueError(f"bad --config {spec!r} (want NAME:P=V[,P=V] or NAME:)")
     return name, parse_params(rest)
 
 
+def parse_config_m5(spec):
+    """'W_4:W=4@W_4' -> (name, params, 'W_4'); without '@' the M5 name is None.
+    The M5 name selects which SandPiper output (one per --m5 configuration
+    of the same TL-Verilog file) is the gate for this parameter set."""
+    body, at, m5 = spec.rpartition("@") if "@" in spec else (spec, "", None)
+    if at and not eqy_check.IDENT.fullmatch(m5 or ""):
+        raise ValueError(f"bad M5 configuration name in --config {spec!r}")
+    name, params = parse_config(body)
+    return name, params, m5
+
+
 def config_check(run_dir, original, generated, top, match_lines, configs, defines=(),
-                 solver=None, recipe=eqy_check.DEFAULT_RECIPE, subdir="configs"):
-    """configs: list of (name, params). Returns {name: verdict summary}."""
+                 solver=None, recipe=eqy_check.DEFAULT_RECIPE, subdir="configs",
+                 gates=None, config_match=None, renames=(), refilter=False):
+    """configs: list of (name, params). Returns {name: verdict summary}.
+    gates: optional {name: gate .sv} (default: generated); config_match:
+    optional {name: match lines} (default: match_lines).
+    refilter: the lines are validated but not yet filtered; run
+    eqy_check.drop_port_lines with THIS configuration's port and net names
+    (a net can exist only under some parameter values, so a filter run at
+    the default parameters can drop a line a configuration needs)."""
+    gates, config_match = gates or {}, config_match or {}
     solver = solver or eqy_check.default_solver()
     cdir = os.path.join(run_dir, subdir)
     os.makedirs(cdir, exist_ok=True)
     out = {}
     for name, params in configs:
         eqy_file = os.path.join(cdir, f"check_{name}.eqy")
+        gate, lines = gates.get(name, generated), config_match.get(name, match_lines)
+        dropped = []
+        if refilter:
+            try:
+                g = eqy_check.design_names(original, top, defines, params, recipe, renames)
+                t = eqy_check.design_names(gate, top, defines, params, recipe)
+            except RuntimeError as e:
+                out[name] = {"pass": False, "reasons": [str(e)], "params": params}
+                continue
+            lines, dropped = eqy_check.drop_port_lines(lines, g[0], t[0], g[1], t[1])
         try:
-            eqy_check.write_eqy(eqy_file, original, generated, top, match_lines,
-                                solver=solver, defines=defines, params=params, recipe=recipe)
+            eqy_check.write_eqy(eqy_file, original, gate, top, lines,
+                                solver=solver, defines=defines, params=params, recipe=recipe,
+                                renames=renames)
         except ValueError as e:
             out[name] = {"pass": False, "reasons": [str(e)], "params": params}
             continue
-        v = eqy_check.run_eqy(eqy_file, os.path.join(cdir, f"eqy_{name}"), match_lines)
+        v = eqy_check.run_eqy(eqy_file, os.path.join(cdir, f"eqy_{name}"), lines)
         out[name] = {"pass": v["pass"], "partitions": v["partitions"],
                      "partition_status_counts": v["partition_status_counts"],
-                     "reasons": v["reasons"], "params": params, "wall_s": v["wall_s"]}
+                     "reasons": v["reasons"], "params": params, "wall_s": v["wall_s"],
+                     "gate": os.path.basename(gate), "match_lines": len(lines),
+                     "dropped_lines": [f"{l}    # {why}" for l, why in dropped]}
     with open(os.path.join(cdir, "configs.json"), "w") as f:
         json.dump(out, f, indent=2)
     return out

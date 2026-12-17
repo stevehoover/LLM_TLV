@@ -21,6 +21,19 @@ Usage:
       [--debug-rounds 2] [--mutations 3|0] [--mutation-seed 1]
       [--tlv <converted.tlv>]   # skip step 1, compile a supplied TL-Verilog file
       [--gen-sv <generated.sv>] # skip steps 1-2, run 3-5 on a supplied gate
+      [--match-file F] [--config-match NAME=F ...]   # supplied match lines, no mapping call
+      [--gold-port-rename OLD=NEW ...]               # gold port renamed before EQY
+      [--m5 NAME=ARGS ... --m5-default NAME]         # one SandPiper output per M5 config;
+                                                     # --config NAME:P=V@M5NAME picks the gate
+
+Calibration options (Dec 17), for judging the old step-by-step flow's files
+with the old flow's own setup: --match-file / --config-match take match
+lines (Verilog names) instead of the mapping call; they pass the same
+validation and port/namesake filter as LLM lines. --gold-port-rename
+applies the old flow's prepared.sv port rename to the original Verilog
+inside Yosys (the rename fails if OLD is missing or NEW exists). --m5 gives
+the old flow's config.json M5_configs; each is compiled from the same
+TL-Verilog, and each --config names the one it is proven against.
 """
 
 import argparse
@@ -95,10 +108,11 @@ class Run:
         return summary
 
 
-def compile_one(run, tlv, gen, top, original, label):
+def compile_one(run, tlv, gen, top, original, label, m5_name=None):
     t0 = time.time()
+    m5_args = run.m5.get(m5_name or run.m5_default, [])
     ok, log = sandpiper.compile_tlv(tlv, gen, top, os.path.join(run.out, "compile"),
-                                    reference_sv=original)
+                                    reference_sv=original, m5_args=m5_args)
     if ok:
         dc = soundness.directive_check(read(tlv), read(gen))
         if not dc["pass"]:
@@ -108,8 +122,38 @@ def compile_one(run, tlv, gen, top, original, label):
                     + "; ".join(dc["directives"]) + "\n")
     with open(os.path.splitext(gen)[0] + ".compile.log", "w") as f:
         f.write(log)
-    run.step("compile", "pass" if ok else "fail", attempt=label, wall_s=round(time.time() - t0, 1))
+    run.step("compile", "pass" if ok else "fail", attempt=label, m5=m5_name or run.m5_default,
+             wall_s=round(time.time() - t0, 1))
     return ok, log
+
+
+def compile_m5_gates(args, run, original):
+    """One gate per non-default --m5 configuration, from converted.tlv.
+    Returns {m5 name: gate path} (default -> generated.sv) or None on a
+    compile failure."""
+    gates = {run.m5_default: os.path.join(run.out, "generated.sv")} if run.m5 else {}
+    for name in sorted(run.m5):
+        if name == run.m5_default:
+            continue
+        gen = os.path.join(run.out, f"generated_{name}.sv")
+        ok, _ = compile_one(run, os.path.join(run.out, "converted.tlv"), gen, args.top, original,
+                            f"m5_{name}", m5_name=name)
+        if not ok:
+            return None
+        gates[name] = gen
+    return gates
+
+
+def supplied_match(path, run, generated, args, params=()):
+    """Match lines from a file, through the same checks as the mapping
+    call's lines. Returns (accepted, rejected, dropped)."""
+    accepted, rejected = eqy_check.filter_match_lines(read(path))
+    run.last_match_raw = list(accepted)
+    gold = eqy_check.design_names(os.path.join(run.out, "original.sv"), args.top, args.define,
+                                  params, args.eqy_recipe, args.renames)
+    gate = eqy_check.design_names(generated, args.top, args.define, params, args.eqy_recipe)
+    accepted, dropped = eqy_check.drop_port_lines(accepted, gold[0], gate[0], gold[1], gate[1])
+    return accepted, rejected, dropped
 
 
 def convert_and_compile(args, run, original, system):
@@ -175,6 +219,17 @@ def convert_and_compile(args, run, original, system):
 
 
 def match_step(args, run, original, generated, system, gold_names, tag=""):
+    if args.match_file:
+        accepted, rejected, dropped = supplied_match(args.match_file, run, generated, args, args.params)
+        with open(os.path.join(run.out, f"match_lines{tag}.eqy"), "w") as f:
+            f.write("\n".join(accepted) + "\n")
+        if rejected or dropped:
+            with open(os.path.join(run.out, f"match_dropped{tag}.txt"), "w") as f:
+                f.write("".join(f"{l}    # rejected: not a match line\n" for l in rejected))
+                f.write("".join(f"{l}    # {why}\n" for l, why in dropped))
+        run.step("match" + tag, "supplied", file=os.path.abspath(args.match_file),
+                 accepted=len(accepted), rejected=len(rejected), dropped_lines=[l for l, _ in dropped])
+        return accepted
     text = prompt("match.md", TOP=args.top, GOLD=read(original), GATE=read(generated))
     try:
         reply, rec = llm.call(text, system=system, model=args.match_model or args.model,
@@ -186,8 +241,9 @@ def match_step(args, run, original, generated, system, gold_names, tag=""):
     with open(os.path.join(run.out, f"match_reply{tag}.txt"), "w") as f:
         f.write(reply)
     accepted, rejected = eqy_check.filter_match_lines(llm.extract_block(reply))
+    run.last_match_raw = list(accepted)
     gate_ports, gate_nets = eqy_check.design_names(generated, args.top, args.define, args.params,
-                                                          args.eqy_recipe)
+                                                   args.eqy_recipe)
     accepted, dropped = eqy_check.drop_port_lines(accepted, gold_names[0], gate_ports,
                                                   gold_names[1], gate_nets)
     with open(os.path.join(run.out, f"match_lines{tag}.eqy"), "w") as f:
@@ -209,7 +265,7 @@ def run_eqy_step(args, run, original, generated, accepted, tag=""):
     eqy_file = os.path.join(run.out, f"check{tag}.eqy")
     eqy_check.write_eqy(eqy_file, original, generated, args.top, accepted,
                         solver=eqy_check.default_solver(), defines=args.define, params=args.params,
-                        recipe=args.eqy_recipe)
+                        recipe=args.eqy_recipe, renames=args.renames)
     workdir = os.path.join(run.out, f"eqy_out{tag}")
     verdict = eqy_check.run_eqy(eqy_file, workdir, accepted)
     verdict["workdir"] = workdir
@@ -222,7 +278,8 @@ def trust_step(args, run, original, generated, accepted):
     """Returns (ok, why): ok if every trust gate that counts toward PASS held
     (3/3 mutants caught, every --config proven)."""
     ok, why = True, []
-    cc = soundness.clock_check(original, generated, args.top, args.define, args.params)
+    cc = soundness.clock_check(original, generated, args.top, args.define, args.params,
+                               renames=args.renames)
     run.info["clock_check"] = cc
     run.step("clock_check", "pass" if cc["pass"] else "fail",
              detail="" if cc["pass"] else f"gate-only clocks {cc.get('gate_only')} {cc.get('error', '')[:300]}")
@@ -232,7 +289,7 @@ def trust_step(args, run, original, generated, accepted):
     if args.mutations:
         m = trust.mutation_check(run.out, original, generated, args.top, accepted,
                                  defines=args.define, params=args.params, seed=args.mutation_seed,
-                                 recipe=args.eqy_recipe)
+                                 recipe=args.eqy_recipe, renames=args.renames)
         run.info["mutation"] = {"caught": m["caught"], "total": m["total"]}
         run.step("mutation", f"{m['caught']}/{m['total']} caught",
                  mutants=[{k: r.get(k) for k in ("kind", "line", "before", "after", "caught",
@@ -243,12 +300,29 @@ def trust_step(args, run, original, generated, accepted):
             ok = False
             why.append(f"mutation {m['caught']}/{m['total']}")
     if args.config:
-        configs = [trust.parse_config(c) for c in args.config]
-        res = trust.config_check(run.out, original, generated, args.top, accepted, configs,
-                                 defines=args.define, recipe=args.eqy_recipe)
+        parsed = [trust.parse_config_m5(c) for c in args.config]
+        configs = [(n, p) for n, p, _ in parsed]
+        gates = {}
+        for n, p, m5 in parsed:
+            if m5 is not None:
+                if m5 not in (run.m5_gates or {}):
+                    raise SystemExit(f"--config {n}: M5 configuration {m5} not given with --m5")
+                gates[n] = run.m5_gates[m5]
+        cmatch = {}
+        for n, p, m5 in parsed:
+            if n in args.config_match_files:
+                acc, rej = eqy_check.filter_match_lines(read(args.config_match_files[n]))
+                cmatch[n] = acc
+                run.step(f"match_config_{n}", "supplied", file=args.config_match_files[n],
+                         valid=len(acc), rejected=len(rej))
+        # Validated lines, filtered per configuration inside config_check.
+        res = trust.config_check(run.out, original, generated, args.top, run.last_match_raw, configs,
+                                 defines=args.define, recipe=args.eqy_recipe, gates=gates,
+                                 config_match=cmatch, renames=args.renames, refilter=True)
         run.info["configs"] = {n: r["pass"] for n, r in res.items()}
         run.step("configs", f"{sum(r['pass'] for r in res.values())}/{len(res)} pass",
-                 results={n: {k: r.get(k) for k in ("pass", "partitions", "reasons")}
+                 results={n: {k: r.get(k) for k in ("pass", "partitions", "reasons", "match_lines",
+                                                     "dropped_lines")}
                           for n, r in res.items()})
         bad = [n for n, r in res.items() if not r["pass"]]
         if bad:
@@ -325,12 +399,35 @@ def main():
     ap.add_argument("--tlv", help="supplied TL-Verilog: skip step 1")
     ap.add_argument("--gen-sv", help="supplied SandPiper-generated Verilog: skip steps 1-2")
     ap.add_argument("--serv-dir", default="<path/to/serv>", help="for the router handoff text")
+    ap.add_argument("--match-file", help="supplied match lines (Verilog names): no mapping call")
+    ap.add_argument("--config-match", action="append", default=[], metavar="NAME=FILE",
+                    help="supplied match lines for one --config")
+    ap.add_argument("--gold-port-rename", action="append", default=[], metavar="OLD=NEW",
+                    help="rename a gold (original) port before EQY, e.g. i_clk=clk")
+    ap.add_argument("--m5", action="append", default=[], metavar="NAME=ARGS",
+                    help="M5 configuration: SandPiper args '--m5def N=V ...'")
+    ap.add_argument("--m5-default", help="M5 configuration of the main EQY run (required with --m5)")
     args = ap.parse_args()
     args.params = trust.parse_params(",".join(args.param))
+    args.renames = eqy_check.parse_renames(args.gold_port_rename)
+    args.config_match_files = dict(x.split("=", 1) for x in args.config_match)
 
     tool_path()
     os.makedirs(args.out, exist_ok=True)
     run = Run(os.path.abspath(args.out))
+    run.m5 = {}
+    for spec in args.m5:
+        name, _, m5text = spec.partition("=")
+        if not eqy_check.IDENT.fullmatch(name):
+            ap.error(f"bad --m5 name in {spec!r}")
+        run.m5[name] = sandpiper.parse_m5_args(m5text)
+    if run.m5 and args.m5_default not in run.m5:
+        ap.error("--m5 needs --m5-default naming one of the --m5 configurations")
+    run.m5_default = args.m5_default
+    run.m5_gates = None
+    run.info["calibration"] = {"match_file": args.match_file, "config_match": args.config_match_files,
+                               "gold_port_renames": args.renames, "m5": args.m5,
+                               "m5_default": args.m5_default}
     original = os.path.join(run.out, "original.sv")
     shutil.copy(args.verilog, original)
     run.system_default = read(os.path.join(HERE, "prompts", "system.md"))
@@ -350,7 +447,7 @@ def main():
         return 2
     try:
         run.gold_names = eqy_check.design_names(original, args.top, args.define, args.params,
-                                                args.eqy_recipe)
+                                                args.eqy_recipe, args.renames)
     except RuntimeError as e:
         run.step("preflight", "fail", detail=f"--top {args.top} not readable in {args.verilog}: {e}")
         run.save(final="preflight_fail")
@@ -386,6 +483,11 @@ def main():
             run.save(final=why)
             return 1
 
+    if run.m5 and not args.gen_sv:
+        run.m5_gates = compile_m5_gates(args, run, original)
+        if run.m5_gates is None:
+            run.save(final="m5_config_does_not_compile")
+            return 1
     if verdict is None:
         accepted = match_step(args, run, original, generated, run.system_default, run.gold_names)
         if accepted is None:

@@ -5,6 +5,7 @@ Run: python3 simple_flow/tests/test_eqy_check.py
 """
 
 import os
+import shutil
 import sys
 import tempfile
 
@@ -128,6 +129,18 @@ def test_drop_same_name_conflicts():
     # Without net lists only ports are checked (old behavior).
     kept, _ = eqy_check.drop_port_lines(lines, set(), set())
     assert kept == lines
+    # Stale lines (a name that exists on neither the nets nor the ports of
+    # its side) are dropped too; wildcards and escaped names are kept.
+    stale = ["gold-match data_hi data_hi", "gold-match cnt nope_a0", "gate-nomatch gone",
+             "gold-match cnt", "gold-match data", "gold-match gen_*.x DEFAULT_*", "gold-nomatch data"]
+    kept, dropped = eqy_check.drop_port_lines(stale, set(), set(), {"data", "cnt"}, {"data"})
+    assert kept == ["gold-match data", "gold-match gen_*.x DEFAULT_*", "gold-nomatch data"], kept
+    assert all("stale" in why for _, why in dropped), dropped
+    # A scope with an index inside a flattened name is not a bit select.
+    kept, dropped = eqy_check.drop_port_lines(
+        ["gold-match gen_csr.x L1_Csr[0].L1_x_a0", "gold-match d[3] L1_Csr[0].L1_x_a0[3]"], set(), set(),
+        {"gen_csr.x", "d"}, {"L1_Csr[0].L1_x_a0"})
+    assert len(kept) == 2 and not dropped, (kept, dropped)
 
 
 def test_top_ports_and_params():
@@ -151,9 +164,18 @@ def test_params_in_template():
     eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"],
                         params=[("W", "4"), ("RESET_STRATEGY", '"NONE"')])
     text = open(p).read()
+    # Recipe main: each side is read with -defer and elaborated once with the
+    # parameters, chparam before the first hierarchy (Dec 17 calibration).
+    for side in ("gold", "gate"):
+        sec = text.split(f"[{side}]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        assert sec[0].startswith("read_verilog -defer -sv -formal"), sec
+        assert sec[1:4] == ["chparam -set W 4 top", 'chparam -set RESET_STRATEGY "NONE" top',
+                            "hierarchy -top top"], sec
     script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    assert script[:3] == ["chparam -set W 4 top", 'chparam -set RESET_STRATEGY "NONE" top',
-                          "hierarchy -top top -check"], script
+    assert script == ["hierarchy -top top -check", "flatten", "proc -ifx", "clean",
+                      "setundef -anyseq"], script
+    eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"], params=[("W", "4")], recipe="prep")
+    assert open(p).read().split("[script]\n", 1)[1].startswith("chparam -set W 4 top\nprep -top top")
     eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"])
     assert open(p).read().split("[script]\n", 1)[1].startswith("hierarchy -top top -check")
     for bad in [("W", "4; rm"), ("W;x", "4"), ("W", "a b")]:
@@ -182,6 +204,44 @@ def test_counterexample_flag():
     assert not v["pass"] and v["counterexample"], v
     v = eqy_check.read_verdict(fake_workdir(status=(), part_status="ERROR"), 1)
     assert not v["pass"] and not v["counterexample"], v
+
+
+def test_gold_port_renames():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "x.eqy")
+    eqy_check.write_eqy(p, "g.sv", "t.sv", "top", [], renames=eqy_check.parse_renames(["i_clk=clk"]))
+    text = open(p).read()
+    gold = text.split("[gold]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    gate = text.split("[gate]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert gold[-3:] == ["cd top", "rename i_clk clk", "cd .."], gold
+    assert not any("rename" in l for l in gate), gate
+    for bad in (["i_clk"], ["i_clk=clk;x"], ["a=b", "a=c"], ["a=b", "c=b"], ["a=b", "b=c"], ["a=a"]):
+        try:
+            eqy_check.parse_renames(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"bad rename accepted: {bad}")
+    try:
+        eqy_check.write_eqy(p, "g.sv", "t.sv", "top", [], recipe="prep", renames=[("a", "b")])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("rename accepted with recipe prep")
+    if not shutil.which("yosys"):
+        return
+    # A rename of a port that does not exist, or onto a name that exists,
+    # makes Yosys fail: it can never merge two signals.
+    g = os.path.join(d, "g.sv")
+    with open(g, "w") as f:
+        f.write("module top(input wire i_clk, input wire a, output reg q);\n"
+                "always @(posedge i_clk) q <= a;\nendmodule\n")
+    assert eqy_check.top_ports(g, "top", renames=[("i_clk", "clk")]) == {"clk", "a", "q"}
+    for bad in ([("nope", "clk")], [("i_clk", "a")]):
+        try:
+            eqy_check.top_ports(g, "top", renames=bad)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"yosys accepted rename {bad}")
 
 
 if __name__ == "__main__":

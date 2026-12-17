@@ -28,14 +28,14 @@ FF_CLK = {"$dff": "CLK", "$dffe": "CLK", "$adff": "CLK", "$adffe": "CLK", "$sdff
           "$aldffe": "CLK", "$dlatch": "EN", "$adlatch": "EN", "$mem_v2": "WR_CLK"}
 
 
-def clocks(path, top, defines=(), params=()):
-    dflags = " ".join(f"-D{d}" for d in defines)
-    chp = "".join(f"chparam -set {n} {v} {top}; " for n, v in params)
+def clocks(path, top, defines=(), params=(), renames=()):
+    """renames: gold port renames, applied as in the EQY file (eqy_check)."""
+    from .eqy_check import read_script
     with tempfile.TemporaryDirectory() as d:
         j = os.path.join(d, "n.json")
         p = subprocess.run(["yosys", "-q", "-p",
-                            f"read_verilog -sv -formal {dflags} {os.path.abspath(path)}; {chp}"
-                            f"hierarchy -top {top} -check; flatten; proc -ifx; opt_clean; write_json {j}"],
+                            read_script(path, top, defines, params, "main", renames)
+                            + f"hierarchy -top {top} -check; flatten; proc -ifx; opt_clean; write_json {j}"],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
         if p.returncode != 0:
             raise RuntimeError(f"yosys could not read {path}: {p.stderr[-1500:]}")
@@ -62,9 +62,9 @@ def clocks(path, top, defines=(), params=()):
     return out
 
 
-def clock_check(gold, gate, top, defines=(), params=()):
+def clock_check(gold, gate, top, defines=(), params=(), renames=()):
     try:
-        g, t = clocks(gold, top, defines, params), clocks(gate, top, defines, params)
+        g, t = clocks(gold, top, defines, params, renames), clocks(gate, top, defines, params)
     except RuntimeError as e:
         return {"pass": False, "error": str(e)}
     gk, tk = {(n, p) for _, n, p in g}, {(n, p) for _, n, p in t}

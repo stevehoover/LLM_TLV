@@ -32,6 +32,11 @@ RECIPES = {"main": os.path.join(HERE, "templates", "check_main.eqy"),
 # list the nets EQY will see (for the match-line filter).
 RECIPE_ELAB = {"main": "hierarchy -top {top} -check; flatten; proc -ifx; clean",
                "prep": "prep -top {top} -flatten"}
+# How each recipe reads a design before RECIPE_ELAB: main reads with -defer
+# and elaborates once with the parameters (see templates/check_main.eqy).
+RECIPE_READ = {"main": "read_verilog -defer -sv -formal {dflags} {path}; {chp}hierarchy -top {top}; {ren}",
+               "prep": "read_verilog -sv -formal {dflags} {path}; {chp}"}
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DEFAULT_RECIPE = "main"
 
 # A net name or EQY pattern: identifiers, hierarchy dots, bit/array
@@ -61,23 +66,56 @@ def filter_match_lines(text):
     return accepted, rejected
 
 
-def top_ports(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE):
+def parse_renames(specs):
+    """['i_clk=clk', ...] -> [('i_clk', 'clk'), ...]. Plain identifiers only,
+    each old and each new name at most once."""
+    out = []
+    for spec in specs:
+        old, sep, new = spec.partition("=")
+        if not sep or not IDENT.fullmatch(old) or not IDENT.fullmatch(new) or old == new:
+            raise ValueError(f"bad port rename {spec!r} (want OLD=NEW, identifiers)")
+        out.append((old, new))
+    olds, news = [o for o, _ in out], [n for _, n in out]
+    if len(set(olds)) != len(olds) or len(set(news)) != len(news) or set(olds) & set(news):
+        raise ValueError(f"port renames must be one to one: {specs}")
+    return out
+
+
+def rename_cmds(top, renames):
+    """Yosys commands that rename ports of the elaborated `top` (gold only).
+    `rename` fails if OLD does not exist or NEW is taken, so a rename can
+    never merge two signals or silently do nothing."""
+    if not renames:
+        return ""
+    return f"cd {top}; " + "".join(f"rename {o} {n}; " for o, n in renames) + "cd ..; "
+
+
+def read_script(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE, renames=()):
+    """Yosys commands that read and (for main) elaborate one side the way
+    the EQY file does, ending in '; ' so RECIPE_ELAB can follow."""
+    if renames and recipe != "main":
+        raise ValueError("port renames are supported with recipe main only")
+    return RECIPE_READ[recipe].format(
+        dflags=" ".join(f"-D{d}" for d in defines), path=os.path.abspath(sv_path), top=top,
+        chp="".join(f"chparam -set {n} {v} {top}; " for n, v in params),
+        ren=rename_cmds(top, renames))
+
+
+def top_ports(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE, renames=()):
     """Port names of `top` in sv_path. Returns a set, or raises RuntimeError
     if Yosys cannot read the file."""
-    return design_names(sv_path, top, defines, params, recipe)[0]
+    return design_names(sv_path, top, defines, params, recipe, renames)[0]
 
 
-def design_names(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE):
+def design_names(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE, renames=()):
     """(ports, nets) of `top` after the recipe's elaboration, as EQY sees
     them, read with Yosys write_json. Yosys-internal names are left out."""
     import json
     import tempfile
-    dflags = " ".join(f"-D{d}" for d in defines)
-    chp = "".join(f"chparam -set {n} {v} {top}; " for n, v in params)
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "ports.json")
-        script = (f"read_verilog -sv -formal {dflags} {os.path.abspath(sv_path)}; {chp}"
-                  f"{RECIPE_ELAB[recipe].format(top=top)}; write_json {out}")
+        script = (read_script(sv_path, top, defines, params, recipe, renames)
+                  + f"{RECIPE_ELAB[recipe].format(top=top)}; write_json {out}")
         p = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=120)
         if p.returncode != 0 or not os.path.exists(out):
@@ -115,6 +153,9 @@ def drop_port_lines(lines, gold_ports, gate_ports, gold_nets=None, gate_nets=Non
     other than X, while the gate also has a net X (or the reverse), conflicts
     the same way; drop it and leave EQY's own by-name pairing, which EQY
     then has to prove like any other.
+    Also with net lists: a line naming a net that exists on neither the
+    port list nor the net list of its side is stale (EQY would ignore it
+    with a warning) and is dropped.
     Returns (kept, dropped) where dropped is a list of (line, reason)."""
     kept, dropped = [], []
     for line in lines:
@@ -138,6 +179,23 @@ def drop_port_lines(lines, gold_ports, gate_ports, gold_nets=None, gate_nets=Non
                     hit.append(f"gate also has a net named {gb}; EQY pairs it with gold {gb} by name")
                 if tb in gold_nets:
                     hit.append(f"gold also has a net named {tb}; EQY pairs it with gate {tb} by name")
+        if not hit and gold_nets is not None and gate_nets is not None:
+            # A line naming a net that does not exist on its side resolves to
+            # nothing in EQY (it only warns). Drop it here, logged, so the
+            # "no match line resolved" vacuity rule judges real lines only.
+            # Wildcards and escaped names are left to EQY.
+            if kind in ("gold-match", "gate-match") and len(names) == 1:
+                checks = [(names[0], gold_nets, gold_ports, "gold"), (names[0], gate_nets, gate_ports, "gate")]
+            else:
+                checks = [(n, gold_nets if side == "gold" else gate_nets, ports, side)
+                          for n, ports, side in sides]
+            for n, nets, ports, side in checks:
+                # Only a trailing bit/range select is stripped: a scope like
+                # L1_DEFAULT_Csr[0].x is part of the flattened net name.
+                full = n.lstrip("\\")
+                b = re.sub(r"\[[^\[\]]*\]$", "", full)
+                if "*" not in full and "\\" not in n and not ({full, b} & (nets | ports)):
+                    hit.append(f"stale: {side} has no net named {b}")
         if hit:
             dropped.append((line, "; ".join(hit)))
         else:
@@ -146,9 +204,10 @@ def drop_port_lines(lines, gold_ports, gate_ports, gold_nets=None, gate_nets=Non
 
 
 def write_eqy(path, gold_sv, gate_sv, top, match_lines, solver="z3", defines=(), params=(),
-              recipe=DEFAULT_RECIPE):
+              recipe=DEFAULT_RECIPE, renames=()):
     """params: (name, value) pairs applied with `chparam -set` to both sides
-    before prep. value is written verbatim (quote strings: '"NONE"')."""
+    before elaboration. value is written verbatim (quote strings: '"NONE"').
+    renames: (old, new) gold port renames (parse_renames), recipe main only."""
     with open(RECIPES[recipe]) as f:
         tpl = f.read()
     dflags = "".join(f" -D{d}" for d in defines)
@@ -158,12 +217,19 @@ def write_eqy(path, gold_sv, gate_sv, top, match_lines, solver="z3", defines=(),
     for n, v in params:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) or not PARAM_VALUE.fullmatch(v):
             raise ValueError(f"refusing parameter {n}={v!r}")
+    for o, n in renames:
+        if not IDENT.fullmatch(o) or not IDENT.fullmatch(n):
+            raise ValueError(f"refusing port rename {o}={n}")
+    if renames and "@GOLD_RENAMES@" not in tpl:
+        raise ValueError(f"recipe {recipe} does not support port renames")
     chp = "".join(f"chparam -set {n} {v} {top}\n" for n, v in params)
+    ren = "".join(f"{c.strip()}\n" for c in rename_cmds(top, renames).split(";") if c.strip())
     text = (tpl.replace("@GOLD@", os.path.abspath(gold_sv))
                .replace("@GATE@", os.path.abspath(gate_sv))
                .replace("@TOP@", top)
                .replace("@DEFINES@", dflags)
                .replace("@PARAMS@\n", chp)
+               .replace("@GOLD_RENAMES@\n", ren)
                .replace("@SOLVER@", solver)
                .replace("@MATCH_LINES@", "\n".join(match_lines)))
     with open(path, "w") as f:

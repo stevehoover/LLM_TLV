@@ -48,9 +48,27 @@ def check_tos():
             f"interactively: {tos_accept_command()}")
 
 
-def compile_tlv(tlv_path, out_sv, top, workdir, timeout=180, reference_sv=None):
+M5DEF = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_]*")
+
+
+def parse_m5_args(text):
+    """'--m5def cond_w_1=1 --m5def cond_shared=0' -> argv list. Only --m5def
+    NAME=VALUE pairs are accepted (the shape of the old flow's config.json
+    M5_configs values); anything else is refused."""
+    words, argv = text.split(), []
+    if len(words) % 2:
+        raise ValueError(f"bad M5 arguments {text!r} (want --m5def NAME=VALUE ...)")
+    for flag, val in zip(words[::2], words[1::2]):
+        if flag != "--m5def" or not M5DEF.fullmatch(val):
+            raise ValueError(f"bad M5 arguments {text!r} (want --m5def NAME=VALUE ...)")
+        argv += [flag, val]
+    return argv
+
+
+def compile_tlv(tlv_path, out_sv, top, workdir, timeout=180, reference_sv=None, m5_args=()):
     """Return (ok, log_text). ok means SandPiper exited 0, wrote out_sv, and
-    Yosys elaborated it with `top` as the top module (see elaborate())."""
+    Yosys elaborated it with `top` as the top module (see elaborate()).
+    m5_args: argv from parse_m5_args, appended to the SandPiper command."""
     check_tos()
     exe = find_sandpiper()
     if not exe:
@@ -59,7 +77,7 @@ def compile_tlv(tlv_path, out_sv, top, workdir, timeout=180, reference_sv=None):
     if os.path.exists(out_sv):
         os.remove(out_sv)
     argv = [exe, "-i", os.path.abspath(tlv_path), "-o", os.path.basename(out_sv),
-            "--outdir", os.path.abspath(os.path.dirname(out_sv))] + SANDPIPER_ARGS
+            "--outdir", os.path.abspath(os.path.dirname(out_sv))] + list(m5_args) + SANDPIPER_ARGS
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                            cwd=workdir, stdin=subprocess.DEVNULL)

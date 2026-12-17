@@ -48,6 +48,7 @@ def main():
             ml = f"match_lines{passed[-1][3:]}.eqy"
     with open(os.path.join(d, ml)) as f:
         lines, _ = eqy_check.filter_match_lines(f.read())
+    raw_lines = list(lines)
     gold = eqy_check.design_names(original, args.top, args.define, recipe=args.recipe)
     gate = eqy_check.design_names(generated, args.top, args.define, recipe=args.recipe)
     lines, dropped = eqy_check.drop_port_lines(lines, gold[0], gate[0], gold[1], gate[1])
@@ -77,11 +78,12 @@ def main():
                                                                "caught", "partition_status_counts",
                                                                "error", "sites", "fallback")} for r in m["mutants"]]}
         if args.config:
-            res = trust.config_check(tdir, original, generated, args.top, lines,
+            res = trust.config_check(tdir, original, generated, args.top, raw_lines,
                                      [trust.parse_config(c) for c in args.config],
-                                     defines=args.define, recipe=args.recipe)
+                                     defines=args.define, recipe=args.recipe, refilter=True)
             out["configs"] = {n: {"pass": r["pass"], "partitions": r.get("partitions"),
-                                  "reasons": r["reasons"]} for n, r in res.items()}
+                                  "reasons": r["reasons"], "dropped_lines": r.get("dropped_lines")}
+                              for n, r in res.items()}
     with open(os.path.join(d, f"trust_{args.recipe}.json"), "w") as f:
         json.dump(out, f, indent=2)
     print(json.dumps({k: v for k, v in out.items() if k != "reasons"}, indent=1)[:3000])

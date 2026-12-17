@@ -26,7 +26,12 @@ A separate, minimal conversion flow. It does not touch the step-by-step router i
    mode (k-induction). The `[script]` recipe is `main` by default
    (`templates/check_main.eqy`): the uncommented `[script]` lines of the
    router's `fev/fev.eqy` on origin/main, `hierarchy -top X -check; flatten;
-   proc -ifx; clean; setundef -anyseq`. `--eqy-recipe prep` selects the v1
+   proc -ifx; clean; setundef -anyseq`. Each side is read with
+   `read_verilog -defer` and elaborated once with its parameters (`chparam`
+   then `hierarchy -top X` in the `[gold]`/`[gate]` sections): `chparam` on
+   a module already elaborated at read time gave false FAILs (Dec 17,
+   serv_bufreg; even `chparam -set MDU 0`, the default value, failed).
+   `--eqy-recipe prep` selects the v1
    script (`prep -top X -flatten; setundef -anyseq`), kept only to compare
    verdicts. On failure: the debug agent (below), then a handoff to the
    router (`lib/handoff.py` writes `handoff.md`; it does not start it).
@@ -158,7 +163,15 @@ call and checked by EQY (`eqy_out_debug_<N>/`).
 - **Configurations**: each `--config NAME:P=V[,P=V]` reruns EQY with
   `chparam -set` on both sides, same gate file, results in
   `configs/configs.json`. `--param NAME=VALUE` sets parameters for the main
-  run as well.
+  run as well. The match lines are filtered again for each configuration
+  with that configuration's port and net names, since a net can exist only
+  under some parameter values.
+- **Match-line filter**: besides lines naming a top-level port and lines
+  that conflict with EQY's by-name pairing, a line naming a net that exists
+  on neither the ports nor the nets of its side is dropped as stale (EQY
+  would ignore it with a warning). This keeps the vacuity rule ("no match
+  line resolved") about real lines; wildcards and escaped names are left
+  to EQY.
 - `trust_check.py --run-dir <dir> --top <m> [--config ...]` reruns EQY and
   both checks on an existing run dir without LLM calls.
 
@@ -178,6 +191,23 @@ python3 simple_flow/simple_flow.py \
 `--tlv <file.tlv>` skips step 1 and compiles a supplied TL-Verilog file.
 `--gen-sv <file.sv>` skips steps 1 and 2 and runs steps 3 to 5 against a
 supplied SandPiper output.
+
+Calibration options (Dec 17), used to judge the old step-by-step flow's
+final files with the old flow's own setup (dec17/calibration/judge_oldflow.py
+derives them from each module directory by one rule):
+
+- `--match-file F` / `--config-match NAME=F`: match lines (Verilog names)
+  instead of the mapping call. Same validation and filters as LLM lines.
+- `--gold-port-rename OLD=NEW`: rename a port of the original before EQY
+  and the clock check, inside Yosys (`rename` fails if OLD is missing or
+  NEW exists). The old flow's gold was prepared.sv, the original with
+  `i_clk` renamed `clk`; this applies the same rename to the original.
+- `--m5 NAME=ARGS --m5-default NAME`: the old flow's config.json
+  M5_configs. Each is compiled from the same TL-Verilog (`ARGS` may only be
+  `--m5def N=V` pairs); `--config NAME:P=V@M5NAME` picks the gate for a
+  parameter set. A file that needs M5 knobs is not one parameterized
+  module; this option exists to judge such files, the flow's own
+  conversions still use parameter ternaries.
 
 Benchmark: `bench/serv13.tsv` lists the 13 serv modules, their top names and
 the parameter configurations the old incremental flow proved;
