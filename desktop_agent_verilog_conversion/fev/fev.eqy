@@ -15,10 +15,9 @@ read_verilog -sv -formal <MODIFIED_FILE>
 #prep -top <MODULE_NAME> -flatten
 hierarchy -top <MODULE_NAME> -check
 flatten
-proc -ifx
+proc
 #splitnets -ports
 clean
-setundef -anyseq
 #sim -w -clock clk -reset reset -rstlen 10 -n 10
 
 
