@@ -2,13 +2,13 @@
 # GOLDEN DESIGN
 ############################################
 [gold]
-read_verilog -sv -formal <ORIGINAL_FILE>
+read_verilog -sv <ORIGINAL_FILE>
 
 ############################################
 # UPDATED / GATE DESIGN
 ############################################
 [gate]
-read_verilog -sv -formal <MODIFIED_FILE>
+read_verilog -sv <MODIFIED_FILE>
 
 [script]
 #chparam -set ...
@@ -16,8 +16,10 @@ read_verilog -sv -formal <MODIFIED_FILE>
 hierarchy -top <MODULE_NAME> -check
 flatten
 proc
+memory -nordff
 #splitnets -ports
 clean
+clk2fflogic
 #sim -w -clock clk -reset reset -rstlen 10 -n 10
 
 
