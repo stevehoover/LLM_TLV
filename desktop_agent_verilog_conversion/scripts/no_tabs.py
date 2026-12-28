@@ -103,7 +103,7 @@ def replace_tabs(lines, tab_width):
     while m := re.match(r'^(?P<pre>[^\t]*)\t(?P<post>.*)$', line):
         align = len(m.group("pre")) % tab_width
         spaces = tab_width - align
-        line = line.replace('\t', ' ' * tab_width)
+        line = line.replace('\t', ' ' * spaces, 1)
     new_lines.append(line)
   return new_lines
 
