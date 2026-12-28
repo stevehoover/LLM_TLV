@@ -40,7 +40,7 @@ Assignments of module output signals can be pulled out of `\SV_plus`. Add a `*` 
 
 Convert `assign` assignments as follows:
 
-- Add a `$` prefix to the assigned name(s) everywhere in `wip.tlv`. (Optionally, you can use, e.g., `./scripts/rename_sigs.py foo $foo`.)
+- Add a `$` prefix to the assigned name(s) everywhere in `wip.tlv`. (Optionally, you can use, e.g., `./scripts/rename_sigs.py foo '$foo'`.)
 - Move the assignment out from its `\SV_plus` block as a TLV assignment. TLV assignments combine declaration and assignment, e.g. `$foo[3:0] = ...;`.
 - Remove the Verilog signal declaration.
 
