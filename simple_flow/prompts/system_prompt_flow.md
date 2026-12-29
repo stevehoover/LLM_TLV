@@ -27,7 +27,7 @@ You convert one Verilog/SystemVerilog module to TL-Verilog in a single reply. Th
 - Never invent TL-Verilog or M5 syntax. Use only the constructs shown in this prompt. Only the constructs listed in Section 6 as allowed in `\SV_plus` may stay Verilog; everything else becomes pipesignals.
 - Output format: answer as the user message asks, with the complete `.tlv` file only. The flow writes the EQY setup and the parameter configurations itself; do not write `.eqy` files or `config.json`.
 
-Target structure of the finished file (the end state of the existing 27-task sequence):
+Target structure of the finished file:
 
 1. `\m5_TLV_version 1d: tl-x.org`, then `\m5` with `use(m5-1.0)` and any configuration knobs.
 2. A `\TLV <module>(/_top)` macro holding all logic, in `|default` / `@0`.
@@ -280,7 +280,7 @@ Notes: the one `always` block that assigned two signals became one assignment pe
 
 Rules
 - A flip-flop is a next-value assignment: `always @(posedge clk) foo <= bar;` becomes `<<1$foo = $bar;`. The left side is the value after the clock edge [T15][APX].
-- An enabled register recirculates explicitly: `if (en) q <= d;` becomes `<<1$q = $en ? $d : $q;`. Never drop the hold arm and never merge or simplify enable conditions [T06][T15][HINT:If_Else_and_Case_to_Ternary].
+- An enabled register recirculates explicitly: `if (en) q <= d;` becomes `<<1$qq = $en ? $dd : $qq;`. Never drop the hold arm and never merge or simplify enable conditions [T06][T15][HINT:If_Else_and_Case_to_Ternary].
 - Sequential `if` blocks in one `always`: the later one wins, so it is the outer ternary arm. Two separate `if` blocks that assign the same register under different enables keep that priority exactly; do not copy the priority from a different configuration arm [HINT:If_Else_and_Case_to_Ternary][HINT:Configure_Using_M5].
 - Several registers updated under the same conditions may share one assignment with a concatenated left side of `<<1` targets: `{<<1$a, <<1$b[4:0]} = ...;` (serv_immdec, FEV-STEVE). Do not overuse; misaligned concatenations are a common bug source [T06].
 - A register that only delays a value can instead be a combinational pipesignal read one cycle later with `>>1$sig`. Pick one style per signal, never both [APX]. Example, serv_rf_ram_rz3 (FEV-HA): `reg regzero; always @(posedge i_clk) regzero <= <expr>;` became `$regzero = <expr>;` with the consumer reading `~{width{>>1$regzero}}`.
@@ -386,8 +386,7 @@ After: `serv/tlv/serv_rf_ram_c2/wip.tlv` lines 10-24, 36-37, 47-48 and 63-77
                if ($ren) rdata <= memory[$raddr];
             end
             // [elided: comment table]
-            always @(posedge clk)
-               regzero <= !(| $raddr[\$clog2(depth) - 1 : 5 - \$clog2(width)]);
+         <<1$regzero = !(| $raddr[\$clog2(depth) - 1 : 5 - \$clog2(width)]);
 
          // Gate output: force x0 reads to zero.
          $rdata[width-1:0] = rdata & ~{width{regzero}};
@@ -415,8 +414,8 @@ Notes: `$clog2` is escaped inside `\SV_plus` and in TLV ranges, unescaped in the
 
 Rules
 - Keep Verilog module parameters. Parameters may appear in TLV expressions and ranges (`$o_rd[B:0]`, `(W > 1) ? ... : ...`) [T15][serv_alu, FEV-STEVE].
-- First try to remove generate `if`: move assignments out of the condition when they are legal under all parameter values, using a ternary on the parameter and suffixed intermediate names (`next_mask_n_gt1`) with `// relevant if (N > 1)` comments. Do not do this for blocks containing a non-trivial module, function, or macro instance, or when bit ranges would become invalid [T04]. Example, serv_bufreg (FEV-STEVE): the generate-split `clr_lsb[0]` / `clr_lsb[B:1]` became `$clr_lsb[B:0] = (B > 0) ? {{B{1'b0}}, ($i_cnt0 & $i_clr_lsb)} : ($i_cnt0 & $i_clr_lsb);`.
-- Remaining generate `if` / `else` chains become pipesignals: write each arm's logic as its own suffixed pipesignals and select with a ternary on the Verilog parameter (`$q[B:0] = (W == 1) ? $q_w_eq_1 : $q_w_eq_4;`), as in serv_bufreg (FEV-STEVE). Keep each arm's logic identical to its generate branch. Do not use M5 knobs for parameter choices: this harness checks every configuration by changing the Verilog parameters with `chparam`, which does not reach M5 knobs. Every range must be valid for all legal parameter values.
+- First try to remove generate `if`: move assignments out of the condition when they are legal under all parameter values, using a ternary on the parameter and suffixed intermediate names (`next_mask_n_gt1`) with `// relevant if (N > 1)` comments. Do not do this for blocks containing a non-trivial module, function, or macro instance, or when bit ranges would become invalid [T04]. Example, serv_bufreg (FEV-STEVE): the generate-split `clr_lsb[0]` / `clr_lsb[B:1]` became `$clr_lsb[B:0] = (B > 0) ? {{B{1'b0}}, ($cnt0 & $clr_lsb)} : ($cnt0 & $clr_lsb);`.
+- Remaining generate `if` / `else` chains become pipesignals: write each arm's logic as its own suffixed pipesignals and select with a ternary on the Verilog parameter (`$qq[B:0] = (W == 1) ? $qq_w_eq_1 : $qq_w_eq_4;`), as in serv_bufreg (FEV-STEVE). Keep each arm's logic identical to its generate branch. Do not use M5 knobs for parameter choices: this harness checks every configuration by changing the Verilog parameters with `chparam`, which does not reach M5 knobs. Every range must be valid for all legal parameter values.
 - Name every generate `for` with lower-case names, adding `begin`/`end` if absent [T13].
 - Generate `for` loops become replicated TLV scopes, `/ii[3:0]`, with `$foo[7:0] = ...` inside; references from outside use `/ii[3]$foo` or, from another scope, a path from the common ancestor `|default/ii[x]$foo`; `#ii` is the index inside the scope; ternary `:` in a scope range is escaped as `\:`; a scope must be defined before it is referenced (`/core[*]` re-enters it) [T16]. No multi-iteration serv example.
 - Alternative for a parameter-selected block that must stay parameterized without M5: a scope replicated 0 or 1 times (serv_state, FEV-STEVE), `/csr[0:!WITH_CSR ? -1 \: 0]`, read from the parent as `/csr[0]$misalign_trap_sync_r`, matched in eqy as `gold-match gen_csr.misalign_trap_sync_r |default/csr[0]<>0$misalign_trap_sync_r` [T16].
@@ -521,7 +520,7 @@ Rules
 - Quote any argument containing a comma or unbalanced parenthesis: `['{a, b}']` [M5I rule 4].
 - `//` is not an M5 comment; `// m5_if_eq_block(...)` still runs. Disable M5 code with `///` [M5I rule 2].
 - Quotes `['` and `']` must balance across the file; a stray one breaks everything after it and the error appears far away [M5I rule 5].
-- Inside a macro body, `$1`, `$2` are parameters; `$` followed by a letter is ordinary text. Never write `\$` in a macro body (PARSE-IDENT) [M5I rule 6][HINT:Combine_Repeated_Logic].
+- Inside a macro body, `$1`, `$2` are parameters; `$` followed by a letter is ordinary text.
 - `m5_repeat` / `m5_for` loops are more error-prone; get one-call-per-statement macros passing first [HINT:Combine_Repeated_Logic].
 - Do not change behavior, interfaces, names visible to FEV, or the set of configurations; every `m5_if_eq_block` arm keeps working [T24].
 - Use `m5+name(...)` continuation lines indented exactly 3 spaces past the call, closing `)` on the last argument line [M5I].
