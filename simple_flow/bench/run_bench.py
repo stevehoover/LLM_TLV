@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLOW = os.path.join(os.path.dirname(HERE), "simple_flow.py")
-SERV = "/Users/hale/projects/research/redwood-eda/serv"
+SERV = os.environ.get("SIMPLE_FLOW_SERV", os.path.expanduser("~/serv"))  # a checkout of stevehoover/serv
 
 
 def load_set(path=os.path.join(HERE, "serv13.tsv")):

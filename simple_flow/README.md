@@ -8,7 +8,12 @@ A separate, minimal conversion flow. It does not touch the step-by-step router i
 1. **Convert.** One LLM call converts the whole Verilog module to TL-Verilog
    (`prompts/convert.md`, with `prompts/tlv_reference.md` inlined). The
    system prompt is `prompts/system.md`, or the file given with
-   `--system-prompt PATH`. The reply may use a ```tlv fence or
+   `--system-prompt PATH`. `prompts/system_prompt_flow.md` is the long prompt
+   used for the reported runs (rules from the 27 router tasks plus 11
+   before/after examples from serv; it is a draft that waits for review,
+   and its header comment says where each example comes from). Pass it
+   with `--system-prompt simple_flow/prompts/system_prompt_flow.md`.
+   The reply may use a ```tlv fence or
    `===FILE: <name>.tlv===` ... `===END===` blocks.
 2. **Compile.** SandPiper-SaaS compiles it, then Yosys elaborates the
    generated Verilog and lints it (an identifier used without a declaration,
