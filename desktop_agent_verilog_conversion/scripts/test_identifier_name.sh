@@ -11,17 +11,17 @@ name=$1
 status=0
 
 # Rule 1: lower-case ASCII word chars only (^[a-z0-9_]+$)
-if ! printf '%s\n' "$name" | sed -n '/^[a-z0-9_]\{1,\}$/ {q 0}; q 1'; then
+if ! printf '%s\n' "$name" | grep -q '^[a-z0-9_]\{1,\}$'; then
   status=$((status | 1))
 fi
 
 # Rule 2: tokens are [a-z]+[0-9]* joined by single '_' (no empty tokens)
-if ! printf '%s\n' "$name" | sed -n '/^[a-z]\{1,\}[0-9]*\(_[a-z]\{1,\}[0-9]*\)*$/ {q 0}; q 1'; then
+if ! printf '%s\n' "$name" | grep -q '^[a-z]\{1,\}[0-9]*\(_[a-z]\{1,\}[0-9]*\)*$'; then
   status=$((status | 2))
 fi
 
 # Rule 3: name must begin with >=2 letters
-if ! printf '%s\n' "$name" | sed -n '/^[a-z]\{2\}/ {q 0}; q 1'; then
+if ! printf '%s\n' "$name" | grep -q '^[a-z]\{2\}'; then
   status=$((status | 4))
 fi
 
