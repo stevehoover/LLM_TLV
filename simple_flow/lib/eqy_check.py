@@ -24,18 +24,24 @@ import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # EQY recipes. "main" is the [script] of the router's fev/fev.eqy on
-# origin/main (Steve's recipe) and is the default; "prep" is the v1
-# simple-flow script, kept to compare verdicts.
+# origin/main (Steve's recipe, after PR 42) and is the default; "strict" is
+# main plus the proposed second PR (read without -formal, memory -nordff,
+# clk2fflogic); "prep" is the v1 simple-flow script, kept to compare verdicts.
 RECIPES = {"main": os.path.join(HERE, "templates", "check_main.eqy"),
+           "strict": os.path.join(HERE, "templates", "check_strict.eqy"),
            "prep": os.path.join(HERE, "templates", "check_prep.eqy")}
 # The same elaboration as each recipe's [script], minus setundef, used to
 # list the nets EQY will see (for the match-line filter).
-RECIPE_ELAB = {"main": "hierarchy -top {top} -check; flatten; proc -ifx; clean",
+RECIPE_ELAB = {"main": "hierarchy -top {top} -check; flatten; proc; clean",
+               "strict": "hierarchy -top {top} -check; flatten; proc; memory -nordff; clean",
                "prep": "prep -top {top} -flatten"}
 # How each recipe reads a design before RECIPE_ELAB: main reads with -defer
 # and elaborates once with the parameters (see templates/check_main.eqy).
 RECIPE_READ = {"main": "read_verilog -defer -sv -formal {dflags} {path}; {chp}hierarchy -top {top}; {ren}",
+               "strict": "read_verilog -defer -sv {dflags} {path}; {chp}hierarchy -top {top}; {ren}",
                "prep": "read_verilog -sv -formal {dflags} {path}; {chp}"}
+# Recipes that read both sides with FORMAL defined (read_verilog -formal).
+RECIPE_FORMAL = {"main": True, "strict": False, "prep": True}
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DEFAULT_RECIPE = "main"
 
@@ -93,8 +99,8 @@ def rename_cmds(top, renames):
 def read_script(sv_path, top, defines=(), params=(), recipe=DEFAULT_RECIPE, renames=()):
     """Yosys commands that read and (for main) elaborate one side the way
     the EQY file does, ending in '; ' so RECIPE_ELAB can follow."""
-    if renames and recipe != "main":
-        raise ValueError("port renames are supported with recipe main only")
+    if renames and recipe not in ("main", "strict"):
+        raise ValueError("port renames are supported with recipes main and strict only")
     return RECIPE_READ[recipe].format(
         dflags=" ".join(f"-D{d}" for d in defines), path=os.path.abspath(sv_path), top=top,
         chp="".join(f"chparam -set {n} {v} {top}; " for n, v in params),
@@ -241,21 +247,57 @@ def default_solver():
     return "yices" if shutil.which("yices-smt2") else "z3"
 
 
+def descendants(pid):
+    """Live descendant pids of pid. EQY and SBY start solver processes in
+    their own process groups, so killing EQY's group alone leaves solvers
+    running after a timeout."""
+    out = subprocess.run(["ps", "-Ao", "pid=,ppid="], capture_output=True, text=True).stdout
+    kids = {}
+    for line in out.splitlines():
+        a = line.split()
+        if len(a) == 2:
+            kids.setdefault(int(a[1]), []).append(int(a[0]))
+    found, todo = [], [pid]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            found.append(c)
+            todo.append(c)
+    return found
+
+
+def kill_tree(p):
+    import signal
+    pids = descendants(p.pid) + [p.pid]
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        pids = [x for x in pids if x != p.pid or p.poll() is None]
+
+
 def run_eqy(eqy_file, workdir, match_lines=(), timeout=1800):
-    """Run EQY and return a verdict dict decided from exit code + files."""
+    """Run EQY and return a verdict dict decided from exit code + files.
+    verdict["timed_out"] is True when EQY was stopped at `timeout` seconds."""
     if os.path.exists(workdir):
         shutil.rmtree(workdir)
     t0 = time.time()
     log_path = workdir + ".log"
-    try:
-        with open(log_path, "w") as log:
-            p = subprocess.run(["eqy", "-d", workdir, eqy_file], stdout=log,
-                               stderr=subprocess.STDOUT, timeout=timeout,
-                               stdin=subprocess.DEVNULL)
-        rc = p.returncode
-    except subprocess.TimeoutExpired:
-        rc = None
+    with open(log_path, "w") as log:
+        p = subprocess.Popen(["eqy", "-d", workdir, eqy_file], stdout=log, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            rc = None
+            kill_tree(p)
     verdict = read_verdict(workdir, rc, match_lines)
+    verdict["timed_out"] = rc is None
     verdict["wall_s"] = round(time.time() - t0, 2)
     verdict["log"] = log_path
     return verdict

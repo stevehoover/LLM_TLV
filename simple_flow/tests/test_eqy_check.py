@@ -71,12 +71,18 @@ def test_template_sections_fixed():
     assert "@" not in text, text  # every placeholder filled
     # Recipe "main" = the [script] of origin/main fev/fev.eqy, uncommented lines.
     script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    assert script == ["hierarchy -top top -check", "flatten", "proc -ifx", "clean",
-                      "setundef -anyseq"], script
+    assert script == ["hierarchy -top top -check", "flatten", "proc", "clean"], script
     eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"], recipe="prep")
     text = open(p).read()
     script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert script == ["prep -top top -flatten", "setundef -anyseq"], script
+    # Recipe "strict" = main read without -formal, plus memory -nordff and clk2fflogic.
+    eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"], recipe="strict")
+    text = open(p).read()
+    assert "@" not in text and "-formal" not in text.split("[gold]", 1)[1], text
+    script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert script == ["hierarchy -top top -check", "flatten", "proc", "memory -nordff", "clean",
+                      "clk2fflogic"], script
 
 
 def test_verdicts():
@@ -172,8 +178,7 @@ def test_params_in_template():
         assert sec[1:4] == ["chparam -set W 4 top", 'chparam -set RESET_STRATEGY "NONE" top',
                             "hierarchy -top top"], sec
     script = text.split("[script]\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    assert script == ["hierarchy -top top -check", "flatten", "proc -ifx", "clean",
-                      "setundef -anyseq"], script
+    assert script == ["hierarchy -top top -check", "flatten", "proc", "clean"], script
     eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"], params=[("W", "4")], recipe="prep")
     assert open(p).read().split("[script]\n", 1)[1].startswith("chparam -set W 4 top\nprep -top top")
     eqy_check.write_eqy(p, "g.sv", "t.sv", "top", ["gold-match a b"])

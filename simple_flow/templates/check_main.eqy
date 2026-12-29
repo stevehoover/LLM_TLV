@@ -3,7 +3,8 @@
 # file), after validation. Every other section is fixed here (chparam lines
 # come from --param/--config, port renames from --gold-port-rename).
 # Recipe "main": the [script] of desktop_agent_verilog_conversion/fev/fev.eqy
-# on origin/main, without its commented-out lines. Each side is read with
+# on origin/main (after PR 42: proc without -ifx, no setundef -anyseq),
+# without its commented-out lines. Each side is read with
 # -defer and elaborated once with its parameters (chparam before the first
 # hierarchy): chparam on an already elaborated module gave false FAILs
 # (serv_bufreg MDU=1 W=1, Dec 17 calibration). The solver is chosen by the
@@ -23,9 +24,8 @@ hierarchy -top @TOP@
 [script]
 hierarchy -top @TOP@ -check
 flatten
-proc -ifx
+proc
 clean
-setundef -anyseq
 
 [match @TOP@]
 @MATCH_LINES@

@@ -25,19 +25,51 @@ A separate, minimal conversion flow. It does not touch the step-by-step router i
 4. **EQY.** Original Verilog (gold) vs generated Verilog (gate), SBY in prove
    mode (k-induction). The `[script]` recipe is `main` by default
    (`templates/check_main.eqy`): the uncommented `[script]` lines of the
-   router's `fev/fev.eqy` on origin/main, `hierarchy -top X -check; flatten;
-   proc -ifx; clean; setundef -anyseq`. Each side is read with
+   router's `fev/fev.eqy` on origin/main after PR 42, `hierarchy -top X
+   -check; flatten; proc; clean`. `--eqy-recipe strict`
+   (`templates/check_strict.eqy`) is main with the three changes of the
+   proposed second PR: both sides read without `-formal`, `memory -nordff`
+   after `proc`, and `clk2fflogic` at the end. Each side is read with
    `read_verilog -defer` and elaborated once with its parameters (`chparam`
    then `hierarchy -top X` in the `[gold]`/`[gate]` sections): `chparam` on
    a module already elaborated at read time gave false FAILs (Dec 17,
    serv_bufreg; even `chparam -set MDU 0`, the default value, failed).
    `--eqy-recipe prep` selects the v1
    script (`prep -top X -flatten; setundef -anyseq`), kept only to compare
-   verdicts. On failure: the debug agent (below), then a handoff to the
+   verdicts. An EQY run is stopped after `--eqy-timeout` seconds (default
+   1800), together with the solver processes it started. With
+   `--abc-on-timeout` (off by default) a timed-out run is then decided by
+   ABC `dprove` on the whole-module miter (`lib/abc_check.py`, the recipe
+   measured on the benchmark as `abc_dprove_synth`); a pass there is final
+   `pass_abc_only`, never `pass`, and only the clock check runs after it.
+   On failure: the debug agent (below), then a handoff to the
    router (`lib/handoff.py` writes `handoff.md`; it does not start it).
 5. **Trust checks** on an EQY pass (`lib/trust.py`): the mutation check and
    the parameter configurations (below), plus the quality gate
    (`lib/quality.py`).
+
+6. **Project testbench** (optional, after an EQY pass; `lib/tb_step.py`, also
+   `tb_check.py` on its own). With `--tb-command "<shell command>"`,
+   `--tb-project DIR` and `--tb-module-file REL`, the flow copies the
+   project, runs its own testbench command once untouched (baseline), then
+   with the SandPiper-generated Verilog in place of the original module
+   file. If that run does not pass, an agent (`prompts/tb_update.md`, at
+   most `--tb-rounds` rounds) may edit testbench and build files only; the
+   flow discards a round that touches a design file, removes a check or
+   changes a literal, and reruns the command itself. A canary run with the
+   module's outputs inverted shows whether the testbench depends on the
+   module at all. Status in `summary.json` "tb": `tb_pass`,
+   `tb_pass_after_update`, `tb_fail` (the run is then not a pass),
+   `tb_baseline_fail`. A testbench pass covers only what the testbench
+   exercises (on serv's hello program a planted XOR bug in serv_alu is not
+   seen; a planted subtract bug is).
+
+`report.md` (`lib/report.py`) is written next to `summary.json` at the end
+of every run. It says what the result rests on and what it does not cover:
+which side of each `` `ifdef `` in the original the proof read (Yosys
+defines `FORMAL` with `-formal`, `SYNTHESIS` without it), a pass that rests
+on ABC alone, checks that were skipped, and whether the project's own
+testbench was run with the converted module.
 
 `summary.json` "final": `pass` only when EQY passed, the clock check
 passed, all 3 mutants were caught, every `--config` passed and the output
@@ -64,9 +96,10 @@ agent's edit is what passed.
   header block. This runs in the compile step, so the fix loop and the
   debug agent see it as a compile error.
 
-Known limits that remain: memories under recipe main (EQY's partitioner
-stops on them, so no memory design can pass), the FORMAL-only proof of
-SandPiper's own header configuration, and the 3-mutant check, which is
+Known limits that remain: memories (recipe main stops with an EQY error
+on them; recipe strict splits a memory into many partitions and is slow, so
+it can time out), the FORMAL-only proof of
+SandPiper's own header configuration under recipes main and prep, and the 3-mutant check, which is
 weak (Yosys `mutate` with 20 mutants is the proposed replacement and is
 not wired in).
 
