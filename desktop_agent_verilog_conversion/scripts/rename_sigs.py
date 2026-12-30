@@ -42,6 +42,11 @@ def validate_name(name):
     result = subprocess.run([script_path, name], capture_output=True, text=True)
     return result.returncode
 
+def name_regex(name):
+    # Matches the whole name. There's no word boundary between a space and "$",
+    # so a pipesignal name like "$foo" can't start with one.
+    return ('' if name.startswith('$') else r'\b') + re.escape(name) + r'\b'
+
 def main():
     usage = """\
 rename_sigs.py [-n] [-f] name1 replacement1 [name2 replacement2 ...]
@@ -54,6 +59,7 @@ Specifically:
 - for names in `fev_full.eqy` with hierarchy, uses the final part (word chars only, e.g., after ".")
 - verifies that replacement names comply with identifier rules
 - verifies the names exist in `wip.tlv` and that replacements don't (unless -t)
+- verifies that no two names get the same replacement and no name gets two (unless -t)
 - stops if any issues are found or if -n or -t are given
 - applies the renaming to wip.tlv
 - copies the fev_full.eqy match section (excluding one-to-one mappings, unless -a) to the
@@ -145,12 +151,20 @@ Examples:
 
     # Check existence and collisions (unless equal)
     for original, replacement in match_list:
-        if re.search(r'\b' + re.escape(original) + r'\b', content) is None:
+        if re.search(name_regex(original), content) is None:
             print(f"Warning: Original name '{original}' does not exist in wip.tlv.")
             status = 1
-        if (original != replacement) and re.search(r'\b' + re.escape(replacement) + r'\b', content):
+        if (original != replacement) and re.search(name_regex(replacement), content):
             print(f"Warning: Replacement name '{replacement}' already exists in wip.tlv.")
             status = 1
+
+    # Different pairs must not share an original or a replacement, or two names would become one.
+    # "$" makes no difference here, because renaming "foo" also renames "$foo".
+    for i, pair in enumerate(match_list):
+        for pair2 in match_list[:i]:
+            if pair != pair2 and any(a.lstrip('$') == b.lstrip('$') for a, b in zip(pair, pair2)):
+                print(f"Warning: '{pair2[0]}' -> '{pair2[1]}' and '{pair[0]}' -> '{pair[1]}' conflict.")
+                status = 1
 
     # Make sure `wip.tlv` contains no `gold-match` lines if replacing.
     if eqy_update and re.search(r'^\s*gold-match\s+', content, re.MULTILINE):
@@ -184,9 +198,11 @@ Examples:
                 else:
                     print("Warning: fev.eqy not updated. No [match ...] section found.")
             
-            # Perform replacements in wip.tlv.
-            for original, replacement in match_list:
-                content = re.sub(r'\b' + re.escape(original) + r'\b', replacement, content)
+            # Perform replacements in wip.tlv, all in one pass so that no new name gets renamed again.
+            if match_list:
+                renames = dict(match_list)
+                regex = '|'.join(name_regex(original) for original in renames)
+                content = re.sub(regex, lambda m: renames[m.group()], content)
             with open('wip.tlv', 'w') as f:
                 f.write(content)
             print("Renaming complete. wip.tlv has been updated.")
